@@ -3,7 +3,7 @@
 // Integration tests start real containers, so they need root and a rootfs
 // with /bin/sh. Run them with:
 //
-//	make rootfs && sudo -E make integration
+//	make rootfs integration
 package container_test
 
 import (
@@ -14,9 +14,14 @@ import (
 	"testing"
 )
 
-// hullBinary builds hull once per test run.
+// hullBinary returns the hull binary to test: $HULL_BINARY if set (that's
+// how `make integration` and CI run it, so the Go toolchain never needs
+// root), otherwise a fresh build.
 func hullBinary(t *testing.T) string {
 	t.Helper()
+	if bin := os.Getenv("HULL_BINARY"); bin != "" {
+		return bin
+	}
 	bin := filepath.Join(t.TempDir(), "hull")
 	out, err := exec.Command("go", "build", "-o", bin, "../../cmd/hull").CombinedOutput()
 	if err != nil {

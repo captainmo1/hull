@@ -1,0 +1,50 @@
+# hull
+
+A tiny container runtime in Go, written from scratch to show what a container actually is: an ordinary Linux process
+with its own namespaces, its own root filesystem and, soon, its own resource limits.
+
+It's small on purpose. Every step is explained in **[docs/WALKTHROUGH.md](docs/WALKTHROUGH.md)**.
+
+```console
+$ make build rootfs
+$ sudo ./bin/hull run --hostname box ./rootfs /bin/sh -c 'hostname; echo "pid $$"; ps -o pid,comm; true'
+box
+pid 1
+PID   COMMAND
+    1 sh
+    6 ps
+```
+
+The container has its own hostname, its shell is PID 1, and it can't see a single host process.
+
+## How it works
+
+1. `hull run` re-executes itself (`/proc/self/exe init`) in new UTS, PID, mount and IPC namespaces.
+2. It sends the container config to that child over a pipe on fd 3.
+3. The child sets the hostname, makes all mounts private, `pivot_root`s into the rootfs, detaches the old root,
+   mounts a fresh `/proc` and `execve`s your command, which becomes PID 1.
+4. The parent forwards termination signals and exits with the container's exit code (128+N for signal N, 127 for
+   command not found).
+
+## Roadmap
+
+- [x] Namespaces (UTS, PID, mount, IPC), `pivot_root`, `/proc`, exit codes, signal forwarding
+- [ ] Minimal `/dev`, Alpine rootfs
+- [ ] cgroups v2 limits: `--memory`, `--cpus`, `--pids`
+- [ ] Networking: network namespace, veth pair, bridge, NAT
+- [ ] overlayfs image layers and `hull pull` from OCI registries
+- [ ] Hardening: capabilities, `no_new_privs`, seccomp, rootless mode with user namespaces
+- [ ] Release builds
+
+## Development
+
+```bash
+make lint test               # no root needed
+make rootfs integration      # starts real containers: needs root and busybox-static
+```
+
+hull is a learning project, not a replacement for runc. Don't run untrusted workloads with it.
+
+## License
+
+MIT

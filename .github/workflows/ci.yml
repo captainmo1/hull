@@ -1,0 +1,40 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: gofmt and go vet
+        run: make lint
+      - name: staticcheck
+        run: go run honnef.co/go/tools/cmd/staticcheck@latest ./...
+      - name: unit tests
+        run: make test
+
+  integration:
+    # GitHub's Ubuntu runners give us passwordless sudo, which is what
+    # creating namespaces and mounting filesystems needs.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: install static busybox
+        run: sudo apt-get update && sudo apt-get install -y busybox-static
+      - name: build rootfs
+        run: make rootfs
+      - name: integration tests
+        run: make integration
