@@ -30,4 +30,4 @@ done
 echo "root:x:0:0:root:/root:/bin/sh" > "$dest/etc/passwd"
 echo "root:x:0:" > "$dest/etc/group"
 
-echo "rootfs ready in $dest ($(ls "$dest/bin" | wc -l) applets)"
+echo "rootfs ready in $dest ($(find "$dest/bin" -mindepth 1 | wc -l) applets)"

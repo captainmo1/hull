@@ -169,6 +169,19 @@ func TestContainer(t *testing.T) {
 		}
 	})
 
+	t.Run("a real distribution runs", func(t *testing.T) {
+		// Only with the Alpine rootfs (make rootfs-alpine): its package
+		// manager is a dynamically linked program, so this also checks
+		// that the musl loader and libraries resolve inside the new root.
+		if _, err := os.Stat(filepath.Join(rootfs, "sbin", "apk")); err != nil {
+			t.Skip("not an Alpine rootfs")
+		}
+		got, code := hullRun(t, bin, rootfs, "apk --version")
+		if code != 0 || !strings.HasPrefix(got, "apk-tools") {
+			t.Errorf("apk --version = %q (exit %d), want apk-tools ...", got, code)
+		}
+	})
+
 	t.Run("exit code is passed through", func(t *testing.T) {
 		if _, code := hullRun(t, bin, rootfs, "exit 7"); code != 7 {
 			t.Errorf("exit code = %d, want 7", code)

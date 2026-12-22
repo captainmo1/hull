@@ -18,6 +18,8 @@ jobs:
           go-version-file: go.mod
       - name: gofmt and go vet
         run: make lint
+      - name: shellcheck
+        run: shellcheck scripts/*.sh
       - name: staticcheck
         run: go run honnef.co/go/tools/cmd/staticcheck@latest ./...
       - name: unit tests
@@ -26,15 +28,24 @@ jobs:
   integration:
     # GitHub's Ubuntu runners give us passwordless sudo, which is what
     # creating namespaces and mounting filesystems needs.
+    name: integration (${{ matrix.rootfs }})
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        rootfs: [busybox, alpine]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: install static busybox
-        run: sudo apt-get update && sudo apt-get install -y busybox-static
-      - name: build rootfs
-        run: make rootfs
+      - name: build busybox rootfs
+        if: matrix.rootfs == 'busybox'
+        run: |
+          sudo apt-get update && sudo apt-get install -y busybox-static
+          make rootfs
+      - name: download Alpine rootfs
+        if: matrix.rootfs == 'alpine'
+        run: make rootfs-alpine
       - name: integration tests
         run: make integration
