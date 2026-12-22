@@ -6,6 +6,7 @@ that way, how to see it working with your own eyes, and the questions an intervi
 Read the chapter, then read the files it points to. The comments in the code are written to be read in that order.
 
 - [Chapter 1: a process in its own namespaces](#chapter-1-a-process-in-its-own-namespaces)
+- [Chapter 2: a minimal /dev and a real distribution](#chapter-2-a-minimal-dev-and-a-real-distribution)
 
 ---
 
@@ -174,3 +175,139 @@ Run the tests: `make test` (no root) and `make integration` (root, needs `make r
 ### Next
 
 Chapter 2: a minimal `/dev`, a real Alpine rootfs, and a few more integration tests.
+
+---
+
+## Chapter 2: a minimal /dev and a real distribution
+
+**Files:** `internal/container/dev_linux.go`, the new step 3 in `rootfs_linux.go`, `scripts/alpine-rootfs.sh`,
+`.github/workflows/ci.yml`
+
+### The problem
+
+At the end of chapter 1, `/dev` inside the container was whatever directory the rootfs shipped. The busybox rootfs
+has none, so the first `cmd > /dev/null` in any script failed. Programs also expect `/dev/urandom` for randomness,
+`/dev/pts` for terminals and `/dev/shm` for shared memory.
+
+The lazy fix would be to bind-mount the host's `/dev` into the container. Never do that: it contains the host's
+disks (`/dev/sda`, `/dev/nvme0n1`), `/dev/mem`, `/dev/kmsg` and every GPU. A root process with the host's disk
+devices can read or rewrite the host's filesystem directly, and no namespace helps.
+
+### What hull builds instead (`setupDev`)
+
+```text
+/dev                  tmpfs (mode 755, nosuid)
+├── null zero full    bind mounts of the host's nodes
+├── random urandom
+├── tty
+├── pts/              devpts, newinstance: the container's own pseudo-terminals
+├── shm/              tmpfs: POSIX shared memory
+├── mqueue/           mqueue: POSIX message queues of the container's IPC namespace
+└── fd stdin stdout stderr ptmx    symlinks
+```
+
+That's the same set of devices Docker and runc give every container. Each one has a job:
+
+| Device | What it's for |
+|---|---|
+| `null` | discards writes, reads as empty. Every shell script uses it. |
+| `zero` | endless zero bytes: `dd if=/dev/zero` to make files, or `mmap` for zeroed memory |
+| `full` | every write fails with ENOSPC. It exists to test what programs do when the disk fills up. |
+| `random`, `urandom` | the kernel's random number generator. TLS libraries need it. |
+| `tty` | "my controlling terminal", whatever it is. `ssh` and `sudo` open it to prompt for passwords. |
+
+### Decisions worth understanding
+
+**A tmpfs on /dev.** Everything we create lives in memory. Nothing is written into the rootfs directory on disk, and
+whatever the rootfs shipped in its own `/dev` is hidden underneath. The integration test
+`nothing leaks into the rootfs on disk` checks this.
+
+**Bind mounts instead of mknod.** You can create a device node with `mknod(2)` if you know its major and minor
+numbers (`/dev/null` is 1,3). That needs CAP_MKNOD, and inside a user namespace the kernel refuses it outright,
+because a device node created there would let an unprivileged user reach real hardware. A bind mount of the host's
+`/dev/null` *is* the same device and works in both cases, which matters for rootless mode in chapter 6. runc does
+both: mknod when it can, bind mounts when it's in a user namespace.
+
+**devpts with `newinstance`.** Without it, the container would share the host's set of pseudo-terminals, and
+`/dev/pts/0` might be your SSH session. A root process that can open your terminal can inject keystrokes into it.
+`newinstance` gives the container an empty, private pty namespace. `ptmxmode=0666` makes its `ptmx` usable, and the
+`/dev/ptmx` symlink points to it. The test `own pseudo-terminal instance` checks that `/dev/pts` holds only `ptmx`.
+
+**Why /dev is built before pivot_root.** We copy device nodes *from* the host's `/dev`. After `pivot_root` and the
+unmount of the old root, the host's `/dev` is gone from our mount table, so it has to happen before.
+
+**mqueue is where the IPC namespace becomes visible.** Chapter 1 created an IPC namespace, but nothing showed it.
+An mqueue filesystem lists the message queues of the IPC namespace it was mounted from, so this mount shows the
+container's own (empty) set.
+
+### What /dev doesn't protect against yet
+
+A root process in the container still has CAP_MKNOD, so it could run `mknod /tmp/disk b 8 0` and open the host's
+first SCSI disk through it. Two things close that door, and both are coming:
+
+- the **device cgroup controller** (chapter 3): the kernel refuses to open any device not on an allow list, whatever
+  the node's permissions say. On cgroup v2 it's an eBPF program attached to the cgroup.
+- **dropping capabilities** (chapter 6): without CAP_MKNOD, mknod fails.
+
+That layering, a filesystem view *and* a kernel-enforced rule, is how real runtimes work. Namespaces decide what a
+process can *see*. cgroups and capabilities decide what it can *do*.
+
+### A real distribution: Alpine
+
+`make rootfs-alpine` runs `scripts/alpine-rootfs.sh`. It downloads the official Alpine minirootfs (about 4 MB, the
+same files the `alpine` image on Docker Hub is built from), checks its SHA-256 and unpacks it.
+
+Be precise about what that checksum proves. The `.sha256` file comes from the same server as the tarball, so it
+catches a corrupt or truncated download, not a compromised mirror: an attacker who can replace the tarball can
+replace the checksum too. To defend against that, pin the hash in your own repo (`ALPINE_SHA256=...`) or verify the
+`.asc` signature against Alpine's published signing key. This is the same trust question as `docker pull` by tag
+versus by digest.
+
+The new test `a real distribution runs` runs `apk --version` inside an Alpine container. `apk` is dynamically linked,
+so the test also proves that the dynamic loader (`/lib/ld-musl-x86_64.so.1`) and its libraries are found inside the
+new root, not on the host.
+
+### CI now tests two root filesystems
+
+The integration job is a matrix: `integration (busybox)` and `integration (alpine)`, with `fail-fast: false` so one
+failing doesn't cancel the other. The lint job also runs `shellcheck` on the scripts. All three jobs run on every
+push.
+
+### See it yourself
+
+```bash
+make build rootfs-alpine
+sudo ./bin/hull run --hostname alpine ./rootfs /bin/sh
+```
+
+Inside:
+
+```sh
+cat /etc/os-release        # Alpine Linux v3.25
+ls -l /dev                 # the minimal set, nothing else
+ls /dev/pts                # only ptmx: none of your host's terminals
+echo hi > /dev/full        # "No space left on device"
+mount | grep /dev          # tmpfs, devpts, shm, mqueue and the bind mounts
+ls /dev/sda /dev/nvme0n1   # No such file or directory
+```
+
+### Questions you should be able to answer
+
+1. **Why not bind-mount the host's /dev into a container?** It holds the host's disks, `/dev/mem`, `/dev/kmsg` and
+   GPUs. A root process with access to the raw disk can rewrite the host's filesystem, whatever the namespaces say.
+2. **Bind mount or mknod for device nodes, and why does it matter for rootless containers?** mknod needs CAP_MKNOD
+   and is refused inside a user namespace. A bind mount of the host's node works in both cases.
+3. **What is /dev/full for?** Testing how programs handle a full disk: every write fails with ENOSPC.
+4. **What does devpts `newinstance` protect against?** Sharing the host's pseudo-terminals. Without it, a container
+   could open a host terminal like `/dev/pts/0` and inject input into it.
+5. **A root process in the container runs `mknod /tmp/sda b 8 0`. What stops it from reading the host's disk?**
+   With hull today, nothing. In Docker, two things do: the device cgroup allow list, and CAP_MKNOD being dropped.
+   (Chapters 3 and 6.)
+6. **You verify a download against a .sha256 file from the same server. What does that protect against?**
+   Corruption, not tampering. For tampering you need a hash or signature that comes from somewhere the attacker
+   doesn't control.
+
+### Next
+
+Chapter 3: cgroups v2. Limits for memory, CPU and the number of processes, and what the OOM killer does inside a
+container.

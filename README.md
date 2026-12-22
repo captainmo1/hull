@@ -21,15 +21,15 @@ The container has its own hostname, its shell is PID 1, and it can't see a singl
 
 1. `hull run` re-executes itself (`/proc/self/exe init`) in new UTS, PID, mount and IPC namespaces.
 2. It sends the container config to that child over a pipe on fd 3.
-3. The child sets the hostname, makes all mounts private, `pivot_root`s into the rootfs, detaches the old root,
-   mounts a fresh `/proc` and `execve`s your command, which becomes PID 1.
+3. The child sets the hostname, makes all mounts private, builds a minimal `/dev`, `pivot_root`s into the rootfs,
+   detaches the old root, mounts a fresh `/proc` and `execve`s your command, which becomes PID 1.
 4. The parent forwards termination signals and exits with the container's exit code (128+N for signal N, 127 for
    command not found).
 
 ## Roadmap
 
 - [x] Namespaces (UTS, PID, mount, IPC), `pivot_root`, `/proc`, exit codes, signal forwarding
-- [ ] Minimal `/dev`, Alpine rootfs
+- [x] Minimal `/dev` (tmpfs, bind-mounted devices, own devpts, shm, mqueue), Alpine rootfs
 - [ ] cgroups v2 limits: `--memory`, `--cpus`, `--pids`
 - [ ] Networking: network namespace, veth pair, bridge, NAT
 - [ ] overlayfs image layers and `hull pull` from OCI registries
@@ -41,7 +41,10 @@ The container has its own hostname, its shell is PID 1, and it can't see a singl
 ```bash
 make lint test               # no root needed
 make rootfs integration      # starts real containers: needs root and busybox-static
+make rootfs-alpine           # or use the official Alpine minirootfs instead (downloads ~4 MB)
 ```
+
+CI runs the integration tests on GitHub's Ubuntu runners against both a busybox and an Alpine rootfs.
 
 hull is a learning project, not a replacement for runc. Don't run untrusted workloads with it.
 
