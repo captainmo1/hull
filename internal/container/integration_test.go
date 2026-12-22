@@ -108,10 +108,64 @@ func TestContainer(t *testing.T) {
 
 	t.Run("old root is gone", func(t *testing.T) {
 		// After pivot_root and the unmount, the mount table should hold
-		// only "/" and "/proc".
+		// only what hull mounted: "/", "/proc", and /dev with its parts.
+		// Nothing from the host's mount table may be left.
 		got, _ := hullRun(t, bin, rootfs, "cut -d' ' -f5 /proc/self/mountinfo | sort | tr '\\n' ' '")
-		if got != "/ /proc" {
-			t.Errorf("mount points = %q, want %q", got, "/ /proc")
+		want := "/ /dev /dev/full /dev/mqueue /dev/null /dev/pts /dev/random /dev/shm /dev/tty /dev/urandom /dev/zero /proc"
+		// /dev/tty is skipped on hosts that don't have one.
+		if got != want && got != strings.Replace(want, " /dev/tty", "", 1) {
+			t.Errorf("mount points = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("/dev holds only the minimal set", func(t *testing.T) {
+		// No host disks, no /dev/mem, no GPUs: only the devices and
+		// links from dev_linux.go.
+		got, _ := hullRun(t, bin, rootfs, "ls /dev | tr '\\n' ' '")
+		want := "fd full mqueue null ptmx pts random shm stderr stdin stdout tty urandom zero"
+		if got != want && got != strings.Replace(want, " tty", "", 1) {
+			t.Errorf("ls /dev = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("device nodes work", func(t *testing.T) {
+		got, _ := hullRun(t, bin, rootfs,
+			"echo discarded > /dev/null && head -c 4 /dev/zero | od -An -tx1 | tr -d ' \\n'")
+		if got != "00000000" {
+			t.Errorf("/dev/zero gave %q, want four zero bytes", got)
+		}
+		// /dev/full exists to test what programs do when a disk fills up.
+		got, _ = hullRun(t, bin, rootfs, "echo x 2>/dev/null > /dev/full; echo $?")
+		if got != "1" {
+			t.Errorf("writing to /dev/full exited %q, want 1", got)
+		}
+	})
+
+	t.Run("own pseudo-terminal instance", func(t *testing.T) {
+		// devpts with "newinstance" starts empty: the host's terminals
+		// (/dev/pts/0, /dev/pts/1...) aren't visible.
+		got, _ := hullRun(t, bin, rootfs, "ls /dev/pts")
+		if got != "ptmx" {
+			t.Errorf("ls /dev/pts = %q, want only ptmx", got)
+		}
+	})
+
+	t.Run("/dev/shm is the container's own tmpfs", func(t *testing.T) {
+		got, _ := hullRun(t, bin, rootfs, "echo ok > /dev/shm/hull-probe && cat /dev/shm/hull-probe && stat -f -c %T /dev/shm")
+		if got != "ok\ntmpfs" {
+			t.Errorf("got %q, want %q", got, "ok\ntmpfs")
+		}
+		hostShm := "/dev/shm/hull-probe"
+		if _, err := os.Stat(hostShm); err == nil {
+			t.Errorf("%s appeared on the host", hostShm)
+		}
+	})
+
+	t.Run("nothing leaks into the rootfs on disk", func(t *testing.T) {
+		// /dev is a tmpfs, so the files we created there must not show
+		// up in the rootfs directory on the host.
+		if _, err := os.Stat(filepath.Join(rootfs, "dev", "null")); err == nil {
+			t.Errorf("rootfs/dev/null exists on disk after the container exited")
 		}
 	})
 

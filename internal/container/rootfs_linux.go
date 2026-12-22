@@ -27,12 +27,18 @@ func setupRootfs(rootfs string) error {
 		return fmt.Errorf("bind mount rootfs: %w", err)
 	}
 
-	// 3. Swap roots. See pivotRoot below.
+	// 3. Build a minimal /dev while the host's /dev is still reachable.
+	// See dev_linux.go.
+	if err := setupDev(rootfs); err != nil {
+		return err
+	}
+
+	// 4. Swap roots. See pivotRoot below.
 	if err := pivotRoot(rootfs); err != nil {
 		return err
 	}
 
-	// 4. Mount a fresh procfs. procfs shows the processes of the PID
+	// 5. Mount a fresh procfs. procfs shows the processes of the PID
 	// namespace it was mounted from, which is now ours, so `ps` inside the
 	// container only sees the container's processes, starting at PID 1.
 	if err := os.MkdirAll("/proc", 0o555); err != nil {

@@ -1,6 +1,7 @@
 // Package container holds everything hull needs to start a container:
 // the parent side (run_linux.go), the container's init (init_linux.go),
-// and the root filesystem switch (rootfs_linux.go).
+// the root filesystem switch (rootfs_linux.go) and the minimal /dev
+// (dev_linux.go).
 package container
 
 import (
