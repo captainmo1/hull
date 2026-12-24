@@ -7,6 +7,7 @@ Read the chapter, then read the files it points to. The comments in the code are
 
 - [Chapter 1: a process in its own namespaces](#chapter-1-a-process-in-its-own-namespaces)
 - [Chapter 2: a minimal /dev and a real distribution](#chapter-2-a-minimal-dev-and-a-real-distribution)
+- [Chapter 3: resource limits with cgroups v2](#chapter-3-resource-limits-with-cgroups-v2)
 
 ---
 
@@ -311,3 +312,185 @@ ls /dev/sda /dev/nvme0n1   # No such file or directory
 
 Chapter 3: cgroups v2. Limits for memory, CPU and the number of processes, and what the OOM killer does inside a
 container.
+
+---
+
+## Chapter 3: resource limits with cgroups v2
+
+**Files:** `internal/cgroups/resources.go` → `internal/cgroups/cgroups_linux.go` → `createCgroup` and `report` in
+`internal/container/run_linux.go` → `internal/container/integration_cgroups_test.go`
+
+### Namespaces limit what you see, cgroups limit what you use
+
+After chapter 2, a container sees only its own processes, mounts and devices, but it can still use all the host's
+memory, every CPU, and as many processes as it likes. One `:(){ :|:& };:` fork bomb inside it would take the whole
+machine down. Control groups (cgroups) are the kernel feature that fixes that.
+
+### cgroup v2 is a filesystem
+
+```text
+/sys/fs/cgroup/                    the root cgroup (cgroup2fs)
+├── cgroup.controllers             "cpuset cpu io memory hugetlb pids rdma misc": what the kernel offers
+├── cgroup.subtree_control         "+cpu +memory +pids": what children of the root may use
+├── system.slice/                  systemd's cgroups for services
+└── hull/                          created by hull, never holds a process itself
+    ├── cgroup.subtree_control     "+cpu +memory +pids"
+    └── 3f9c2a1b7d0e/              one container (--name, or a random name)
+        ├── cgroup.procs           the PIDs in it
+        ├── memory.max             268435456
+        ├── memory.swap.max        0
+        ├── cpu.max                50000 100000
+        ├── pids.max               64
+        ├── cpu.stat               usage_usec, nr_throttled, throttled_usec ...
+        ├── memory.events          ... oom_kill 1
+        └── memory.peak            highest memory use so far
+```
+
+Every directory is a cgroup. `mkdir` creates one, complete with its interface files, `rmdir` deletes it, and you
+configure it by writing plain text into files. There's no special syscall and no library. That's the whole of
+`cgroups_linux.go`: `os.Mkdir`, `os.WriteFile`, `os.ReadFile`.
+
+**v1 versus v2.** cgroup v1 had a separate hierarchy per controller (`/sys/fs/cgroup/memory/...`,
+`/sys/fs/cgroup/cpu/...`), so one process could sit in different places in each, which made consistent limits hard.
+v2 has one tree, and each process is in exactly one cgroup. Current distributions boot with v2, and so do GitHub's
+runners. Some machines and sandboxes still use v1, so hull refuses limits there, and the limit tests are written to
+run in CI (see below).
+
+### Two rules that explain the code
+
+1. **A controller only works in a cgroup if its parent enabled it for its children**, by writing `+memory` into
+   the parent's `cgroup.subtree_control`. So `Create` enables the controllers in the root (for `hull/`) and in
+   `hull/` (for the container).
+2. **No internal processes.** A cgroup that hands controllers down to children can't have processes of its own.
+   That's why `hull/` stays empty and every container gets a child cgroup.
+
+### The limits, file by file
+
+| Flag | File | Value | What the kernel does |
+|---|---|---|---|
+| `--memory 256m` | `memory.max` | `268435456` | Over the limit, the kernel reclaims memory (page cache first), and if that fails, the OOM killer picks a process *in this cgroup*. |
+| (with `--memory`) | `memory.swap.max` | `0` | No swap, so `memory.max` is the real ceiling and a container can't make the host thrash. |
+| `--cpus 0.5` | `cpu.max` | `50000 100000` | At most 50 ms of CPU time in every 100 ms period. Once the quota is spent, every thread in the cgroup waits for the next period. |
+| `--pids 64` | `pids.max` | `64` | `fork()` and `clone()` fail with EAGAIN once there are 64 *tasks*. Tasks include threads. |
+
+Two details are worth knowing for interviews:
+
+- **CPU limits throttle, they don't slow down evenly.** With `--cpus 0.5`, a request that needs 80 ms of CPU runs
+  for 50 ms, then the whole cgroup is frozen for the rest of the 100 ms period, then it finishes. Average throughput
+  is fine, and tail latency gets worse. `cpu.stat` counts it in `nr_throttled` and `throttled_usec`. That's why many
+  Kubernetes teams set CPU *requests* (which become `cpu.weight`, a relative share) and skip CPU *limits*.
+- **`pids.max` counts threads.** hull's init is a Go program and runs inside the cgroup until it execs your command.
+  The Go runtime starts several threads at once, so a limit of 3 would kill hull before your command ever ran. That's
+  why `--pids` has a minimum of 16. Any runtime whose init runs inside the cgroup has to allow for this.
+
+### Starting the container inside the cgroup: CLONE_INTO_CGROUP
+
+The classic way to put a process in a cgroup is to write its PID into `cgroup.procs`. If you do that after starting
+it, there's a window where the process runs without limits. A fork bomb only needs microseconds.
+
+hull uses `CLONE_INTO_CGROUP` (Linux 5.7+) instead. In Go, that's two fields:
+
+```go
+cmd.SysProcAttr.UseCgroupFD = true
+cmd.SysProcAttr.CgroupFD = int(fd.Fd()) // an open fd of /sys/fs/cgroup/hull/<name>
+```
+
+The kernel then creates the child directly in the cgroup. There is no moment where it's outside.
+
+(hull would actually be safe with the old approach too: its init blocks reading the config pipe before it runs
+anything of yours. If you mention that in an interview, you've shown you understand the race, not just the fix.)
+
+### Exit code 137 and the OOM killer
+
+When the OOM killer stops a process, it sends SIGKILL, so the shell reports `128 + 9 = 137`. On its own, 137 is
+ambiguous: someone could have run `kill -9`. The cgroup knows the difference: `memory.events` has an `oom_kill`
+counter. After the container exits, `report` reads it and says so:
+
+```text
+$ sudo ./bin/hull run --memory 32m ./rootfs /bin/sh -c 'head -c 64m /dev/zero | tail > /dev/null'
+hull: the OOM killer stopped 2 process(es): the container hit its memory limit of 32.0MiB
+$ echo $?
+137
+```
+
+(That output is from the CI run on GitHub.) Kubernetes does the same thing: when a container is OOM-killed, the pod
+status says `OOMKilled`, based on the same kernel signal.
+
+### Cleaning up
+
+`Destroy` runs when the container exits:
+
+1. When a PID namespace's init (your command) exits, the kernel kills everything else in that namespace. So
+   normally the cgroup is already emptying.
+2. `cgroup.kill` (Linux 5.14+) sends SIGKILL to everything left, including any process that somehow left the PID
+   namespace but not the cgroup.
+3. `rmdir` fails with EBUSY until the last process is really gone, so `Destroy` retries for up to 2 seconds.
+
+A runtime that skips this leaks empty cgroups on every run. The test `limits are written and the cgroup is removed`
+checks the directory is gone after exit.
+
+### How it's tested without cgroup v2 here
+
+- **Unit tests** (`internal/cgroups/cgroups_test.go`) run `Create` against a fake cgroup root: a temp directory with
+  a `cgroup.controllers` file. They check the files written, the controllers enabled at each level, and the errors,
+  with no root and no cgroup v2.
+- **Integration tests** (`integration_cgroups_test.go`) skip unless `/sys/fs/cgroup` is cgroup2fs, so they run on
+  GitHub's runners. They check the real kernel behaviour: an OOM kill, a fork bomb stopped by `--pids`
+  ("can't fork: Resource temporarily unavailable"), and `--cpus 0.5` giving **1.03 s** of CPU time over 2 s of
+  spinning, measured from `cpu.stat`.
+- On a cgroup v1 machine, `hull run --memory ...` fails with a clear error instead of pretending to apply a limit.
+
+### Not done yet: the device controller
+
+Chapter 2 ended with the open `mknod` hole. On cgroup v1 the device controller was a file (`devices.allow`). On v2
+it's an eBPF program of type `BPF_PROG_TYPE_CGROUP_DEVICE` attached to the cgroup, which allows or denies each
+device open. That needs a small eBPF program and a loader, so it moves to chapter 6 along with capabilities.
+
+### See it yourself
+
+You need a machine with cgroup v2: `stat -fc %T /sys/fs/cgroup` should print `cgroup2fs`.
+
+```bash
+make build rootfs
+
+# OOM kill
+sudo ./bin/hull run --memory 32m ./rootfs /bin/sh -c 'head -c 64m /dev/zero | tail > /dev/null'; echo "exit $?"
+
+# fork bomb against --pids
+sudo ./bin/hull run --pids 16 ./rootfs /bin/sh -c 'while :; do sleep 60 & done'
+
+# half a CPU, then look at the numbers
+sudo ./bin/hull run --cpus 0.5 --stats ./rootfs /bin/sh -c "timeout 2 sh -c 'while :; do :; done'"
+
+# watch a running container's cgroup from the host
+sudo ./bin/hull run --name demo --memory 64m ./rootfs /bin/sleep 30 &
+cat /sys/fs/cgroup/hull/demo/cgroup.procs /sys/fs/cgroup/hull/demo/memory.current
+systemd-cgls /hull
+```
+
+### Questions you should be able to answer
+
+1. **What's the difference between cgroup v1 and v2?** v1 has a separate hierarchy per controller, so a process can
+   be in different places in each. v2 has one tree, each process is in exactly one cgroup, and controllers are
+   enabled per subtree.
+2. **What is the "no internal processes" rule?** A cgroup that enables controllers for its children can't contain
+   processes itself. That's why runtimes use a parent cgroup (`hull/`, `system.slice/`) plus one child per container.
+3. **A container exits with code 137. What happened, and how do you confirm it?** SIGKILL. To confirm an OOM kill,
+   check `memory.events` (`oom_kill`) in its cgroup, `dmesg` for the kernel's OOM report, or `OOMKilled` in
+   `kubectl describe pod`.
+4. **An app has a CPU limit of 0.5 and its p99 latency is bad, but average CPU is under 50%. Why?** CFS bandwidth
+   throttling: bursts use up the 50 ms quota early in each 100 ms period, and then the whole cgroup waits. Look at
+   `nr_throttled` and `throttled_usec` in `cpu.stat`.
+5. **How do Kubernetes resources map to these files?** `limits.memory` → `memory.max`, `limits.cpu` → `cpu.max`,
+   `requests.cpu` → `cpu.weight`. Memory requests are used for scheduling and eviction, not written as a hard limit.
+6. **Why start the process with CLONE_INTO_CGROUP instead of writing its PID to cgroup.procs?** Writing the PID
+   after start leaves a window where the process runs unlimited. CLONE_INTO_CGROUP creates it inside the cgroup.
+7. **Why does hull refuse `--pids 3`?** `pids.max` counts threads, and hull's Go init needs several before it execs
+   your command.
+8. **Why set `memory.swap.max` to 0?** So the memory limit is real. With swap, a container over its limit swaps
+   instead of being stopped, and that can slow down the whole host.
+
+### Next
+
+Chapter 4: networking. A network namespace, a veth pair, a bridge and NAT, so the container can reach the internet
+without seeing the host's interfaces.
