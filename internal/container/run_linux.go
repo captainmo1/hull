@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"os/signal"
 	"syscall"
+
+	"github.com/captainmo1/hull/internal/cgroups"
 )
 
 // InitArg is the argv[1] hull gives itself when it re-executes as the
@@ -81,6 +83,35 @@ func Run(cfg *Config) (int, error) {
 		Pdeathsig: syscall.SIGKILL,
 	}
 
+	// Resource limits: give the container its own cgroup. See
+	// internal/cgroups and walkthrough chapter 3.
+	var cg *cgroups.Cgroup
+	if cfg.NeedsCgroup() {
+		if cg, err = createCgroup(cfg); err != nil {
+			r.Close()
+			w.Close()
+			return 0, err
+		}
+		defer func() {
+			if err := cg.Destroy(); err != nil {
+				fmt.Fprintf(os.Stderr, "hull: %v\n", err)
+			}
+		}()
+		fd, err := cg.Open()
+		if err != nil {
+			r.Close()
+			w.Close()
+			return 0, err
+		}
+		defer fd.Close()
+		// CLONE_INTO_CGROUP (Linux 5.7+): the kernel creates the child
+		// directly inside the cgroup. There is no moment where the
+		// container runs unlimited, which writing its PID into
+		// cgroup.procs after it started could not promise.
+		cmd.SysProcAttr.UseCgroupFD = true
+		cmd.SysProcAttr.CgroupFD = int(fd.Fd())
+	}
+
 	if err := cmd.Start(); err != nil {
 		r.Close()
 		w.Close()
@@ -101,7 +132,49 @@ func Run(cfg *Config) (int, error) {
 	stop := forwardSignals(cmd.Process)
 	defer stop()
 
-	return exitCode(cmd.Wait())
+	code, err := exitCode(cmd.Wait())
+	if cg != nil {
+		report(cfg, cg)
+	}
+	return code, err
+}
+
+// createCgroup checks that the machine has cgroup v2 and makes the
+// container's cgroup.
+func createCgroup(cfg *Config) (*cgroups.Cgroup, error) {
+	if !cgroups.IsV2(cgroups.DefaultRoot) {
+		return nil, errors.New("--memory, --cpus, --pids and --stats need cgroup v2, " +
+			"and this machine still uses cgroup v1 (check: stat -fc %T /sys/fs/cgroup should print cgroup2fs)")
+	}
+	var extra []string
+	if cfg.Stats {
+		// memory.peak only exists where the memory controller is on.
+		extra = append(extra, "memory")
+	}
+	return cgroups.Create(cgroups.DefaultRoot, cfg.Name, cfg.Resources, extra...)
+}
+
+// report tells the user what the container used, and above all whether
+// the OOM killer stopped something: otherwise all they'd see is a
+// mysterious exit code 137.
+func report(cfg *Config, cg *cgroups.Cgroup) {
+	st, err := cg.Stats()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "hull: read container stats: %v\n", err)
+		return
+	}
+	if st.OOMKills > 0 {
+		fmt.Fprintf(os.Stderr, "hull: the OOM killer stopped %d process(es): the container hit its memory limit of %s\n",
+			st.OOMKills, cgroups.FormatBytes(cfg.Resources.MemoryBytes))
+	}
+	if cfg.Stats {
+		peak := "unknown"
+		if st.MemoryPeak > 0 {
+			peak = cgroups.FormatBytes(st.MemoryPeak)
+		}
+		fmt.Fprintf(os.Stderr, "hull: stats: cpu %.2fs, memory peak %s, oom kills %d\n",
+			st.CPUUsage.Seconds(), peak, st.OOMKills)
+	}
 }
 
 // forwardSignals passes termination signals sent to hull on to the

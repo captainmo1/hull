@@ -30,7 +30,7 @@ func TestNewConfig(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg, err := NewConfig(tt.positional, tt.hostname)
+			cfg, err := NewConfig(tt.positional, Options{Hostname: tt.hostname})
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 					t.Fatalf("got err %v, want one containing %q", err, tt.wantErr)
@@ -56,7 +56,7 @@ func TestNewConfigMakesRootfsAbsolute(t *testing.T) {
 	if err := os.Mkdir("rootfs", 0o755); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := NewConfig([]string{"rootfs", "/bin/true"}, "box")
+	cfg, err := NewConfig([]string{"rootfs", "/bin/true"}, Options{Hostname: "box"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,6 +80,43 @@ func TestValidateHostname(t *testing.T) {
 	for _, h := range invalid {
 		if err := validateHostname(h); err == nil {
 			t.Errorf("validateHostname(%q) = nil, want an error", h)
+		}
+	}
+}
+
+func TestNewConfigNameAndLimits(t *testing.T) {
+	dir := t.TempDir()
+	cfg, err := NewConfig([]string{dir, "/bin/sh"}, Options{Hostname: "box", Memory: "64m", CPUs: "0.5", Pids: 32, Stats: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Name) != 12 {
+		t.Errorf("default name %q should be 12 hex characters", cfg.Name)
+	}
+	if cfg.Resources.MemoryBytes != 64<<20 || cfg.Resources.CPUs != 0.5 || cfg.Resources.PidsMax != 32 {
+		t.Errorf("resources = %+v", cfg.Resources)
+	}
+	if !cfg.NeedsCgroup() {
+		t.Error("limits set, but NeedsCgroup() is false")
+	}
+
+	other, _ := NewConfig([]string{dir, "/bin/sh"}, Options{Hostname: "box"})
+	if other.Name == cfg.Name {
+		t.Error("two containers got the same random name")
+	}
+	if other.NeedsCgroup() {
+		t.Error("no limits and no --stats, but NeedsCgroup() is true")
+	}
+
+	for _, opts := range []Options{
+		{Hostname: "box", Memory: "1k"},
+		{Hostname: "box", CPUs: "lots"},
+		{Hostname: "box", Pids: 3},
+		{Hostname: "box", Name: "../escape"},
+		{Hostname: "box", Name: ".hidden"},
+	} {
+		if _, err := NewConfig([]string{dir, "/bin/sh"}, opts); err == nil {
+			t.Errorf("NewConfig(%+v) succeeded, want an error", opts)
 		}
 	}
 }

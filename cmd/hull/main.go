@@ -22,6 +22,13 @@ Usage:
 
 Flags for run:
   --hostname string   hostname inside the container (default "hull")
+  --name string       container name, used for its cgroup (default: random)
+  --memory size       memory limit, e.g. 256m or 1g (no swap on top)
+  --cpus number       CPU limit, e.g. 0.5 or 2
+  --pids number       most processes and threads at once (min 16)
+  --stats             print CPU time, peak memory and OOM kills on exit
+
+--memory, --cpus, --pids and --stats need cgroup v2.
 
 hull must run as root, because it creates namespaces and mounts filesystems.
 `
@@ -69,7 +76,13 @@ func run(args []string) int {
 func cmdRun(args []string) int {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.Usage = func() { fmt.Fprint(os.Stderr, usage) }
-	hostname := fs.String("hostname", "hull", "hostname inside the container")
+	var opts container.Options
+	fs.StringVar(&opts.Hostname, "hostname", "hull", "hostname inside the container")
+	fs.StringVar(&opts.Name, "name", "", "container name")
+	fs.StringVar(&opts.Memory, "memory", "", "memory limit")
+	fs.StringVar(&opts.CPUs, "cpus", "", "CPU limit")
+	fs.Int64Var(&opts.Pids, "pids", 0, "process and thread limit")
+	fs.BoolVar(&opts.Stats, "stats", false, "print resource usage on exit")
 
 	// flag stops parsing at the first non-flag argument, so in
 	// `hull run --hostname box ./rootfs ls -l` the "-l" goes to ls, not hull.
@@ -77,7 +90,7 @@ func cmdRun(args []string) int {
 		return 2
 	}
 
-	cfg, err := container.NewConfig(fs.Args(), *hostname)
+	cfg, err := container.NewConfig(fs.Args(), opts)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "hull run: %v\n", err)
 		return 2
