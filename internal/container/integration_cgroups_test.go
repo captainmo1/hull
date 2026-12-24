@@ -88,6 +88,7 @@ func TestCgroups(t *testing.T) {
 		// lines" of a stream with no newlines: 64 MiB against a 32 MiB limit.
 		_, stderr, code := hullRunArgs(t, bin, "run", "--memory", "32m", rootfs,
 			"/bin/sh", "-c", "head -c 64m /dev/zero | tail > /dev/null")
+		t.Logf("exit %d, stderr: %s", code, stderr)
 		if code != 128+9 {
 			t.Errorf("exit code = %d, want %d (SIGKILL)", code, 128+9)
 		}
@@ -101,6 +102,7 @@ func TestCgroups(t *testing.T) {
 		// The shell's fork(2) fails with EAGAIN once the cgroup is full.
 		_, stderr, code := hullRunArgs(t, bin, "run", "--pids", "16", rootfs, "/bin/sh", "-c",
 			"i=0; while [ $i -lt 30 ]; do sleep 5 & i=$((i+1)); done; echo all started")
+		t.Logf("exit %d, stderr: %s", code, stderr)
 		if code == 0 || !strings.Contains(strings.ToLower(stderr), "fork") {
 			t.Errorf("exit %d, stderr %q: want a failed fork", code, stderr)
 		}
@@ -115,6 +117,7 @@ func TestCgroups(t *testing.T) {
 		if m == nil {
 			t.Fatalf("no stats line in stderr %q", stderr)
 		}
+		t.Logf("stderr: %s", stderr)
 		used, _ := strconv.ParseFloat(m[1], 64)
 		if used < 0.5 || used > 1.5 {
 			t.Errorf("used %.2fs of CPU in 2s with --cpus 0.5, want about 1s", used)
