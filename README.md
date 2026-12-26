@@ -26,23 +26,35 @@ $ sudo ./bin/hull run --cpus 0.5 --stats ./rootfs /bin/sh -c "timeout 2 sh -c 'w
 hull: stats: cpu 1.03s, memory peak 1.2MiB, oom kills 0
 ```
 
+And give it a network of its own:
+
+```console
+$ sudo ./bin/hull run --net bridge ./rootfs /bin/sh -c 'ip -4 -o addr show eth0; ip route; wget -qO /dev/null http://example.com && echo online'
+2: eth0    inet 10.77.0.2/24 scope global eth0 ...
+default via 10.77.0.1 dev eth0
+10.77.0.0/24 dev eth0 scope link  src 10.77.0.2
+online
+```
+
 ## How it works
 
-1. `hull run` re-executes itself (`/proc/self/exe init`) in new UTS, PID, mount and IPC namespaces.
+1. `hull run` re-executes itself (`/proc/self/exe init`) in new UTS, PID, mount, IPC and network namespaces.
 2. It sends the container config to that child over a pipe on fd 3.
 3. The child sets the hostname, makes all mounts private, builds a minimal `/dev`, `pivot_root`s into the rootfs,
    detaches the old root, mounts a fresh `/proc` and `execve`s your command, which becomes PID 1.
 4. With `--memory`, `--cpus` or `--pids`, the child is created directly inside its own cgroup
    (`/sys/fs/cgroup/hull/<name>`) with `CLONE_INTO_CGROUP`.
-5. The parent forwards termination signals, reports OOM kills, removes the cgroup and exits with the container's exit
-   code (128+N for signal N, 127 for command not found).
+5. Every container gets its own network namespace. With `--net bridge`, hull plugs a veth pair into the `hull0`
+   bridge before init starts, through a small hand-written netlink client, and NATs outbound traffic.
+6. The parent forwards termination signals, reports OOM kills, cleans up the cgroup, veth and address, and exits with
+   the container's exit code (128+N for signal N, 127 for command not found).
 
 ## Roadmap
 
 - [x] Namespaces (UTS, PID, mount, IPC), `pivot_root`, `/proc`, exit codes, signal forwarding
 - [x] Minimal `/dev` (tmpfs, bind-mounted devices, own devpts, shm, mqueue), Alpine rootfs
 - [x] cgroups v2 limits: `--memory`, `--cpus`, `--pids`, `--stats`, OOM reporting, cleanup
-- [ ] Networking: network namespace, veth pair, bridge, NAT
+- [x] Networking: own network namespace, `--net none|bridge|host`, veth pair, bridge, NAT, IPAM, DNS, hand-written netlink
 - [ ] overlayfs image layers and `hull pull` from OCI registries
 - [ ] Hardening: capabilities, `no_new_privs`, seccomp, eBPF device filter, rootless mode with user namespaces
 - [ ] Release builds
@@ -51,7 +63,7 @@ hull: stats: cpu 1.03s, memory peak 1.2MiB, oom kills 0
 
 ```bash
 make lint test               # no root needed
-make rootfs integration      # starts real containers: needs root and busybox-static
+make rootfs integration      # starts real containers: needs root, busybox-static and iptables
 make rootfs-alpine           # or use the official Alpine minirootfs instead (downloads ~4 MB)
 ```
 

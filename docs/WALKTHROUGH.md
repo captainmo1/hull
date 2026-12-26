@@ -8,6 +8,7 @@ Read the chapter, then read the files it points to. The comments in the code are
 - [Chapter 1: a process in its own namespaces](#chapter-1-a-process-in-its-own-namespaces)
 - [Chapter 2: a minimal /dev and a real distribution](#chapter-2-a-minimal-dev-and-a-real-distribution)
 - [Chapter 3: resource limits with cgroups v2](#chapter-3-resource-limits-with-cgroups-v2)
+- [Chapter 4: networking from scratch](#chapter-4-networking-from-scratch)
 
 ---
 
@@ -494,3 +495,267 @@ systemd-cgls /hull
 
 Chapter 4: networking. A network namespace, a veth pair, a bridge and NAT, so the container can reach the internet
 without seeing the host's interfaces.
+
+---
+
+## Chapter 4: networking from scratch
+
+**Files:** `internal/netlink/netlink_linux.go` → `internal/network/network_linux.go`, `ipam.go`, `etc.go` →
+`allocateAddress` and the two networking parts of `Run` in `internal/container/run_linux.go` → `configureNetwork` in
+`init_linux.go` → `bindEtcFiles` and `safeMountTarget` in `rootfs_linux.go`
+
+### Where we were
+
+Chapters 1 to 3 never created a network namespace, so every container shared the host's network: same interfaces,
+same ports, same firewall. A container could bind to port 22 on the host, or talk to anything the host could.
+Now every container gets its own network namespace unless you ask for the host's:
+
+| `--net` | Network namespace | What the container sees |
+|---|---|---|
+| `none` (default) | its own | only `lo`, brought up |
+| `bridge` | its own | `lo` and `eth0` with an address on 10.77.0.0/24, a default route, DNS, internet through NAT |
+| `host` | the host's | every host interface. Fast and simple, with no isolation at all. |
+
+### The bridge network
+
+```text
+ container A (netns)        container B (netns)
+   eth0 10.77.0.2             eth0 10.77.0.3
+      │  veth pair               │  veth pair
+   hv3f9c2a1b (host end)      hv7d0e4c11 (host end)
+      └────────────┬─────────────┘
+            hull0 bridge 10.77.0.1/24          ← every container's default gateway
+                   │
+          host routing (ip_forward=1)
+                   │
+        iptables nat POSTROUTING MASQUERADE    ← rewrite the source to the host's address
+                   │
+             host eth0 ──── internet
+```
+
+- A **veth pair** is a virtual cable: two interfaces, and whatever goes in one comes out the other. One end stays on
+  the host, and the other is the container's `eth0`.
+- A **bridge** is a virtual switch. Plugging every host end into `hull0` lets containers reach each other, and
+  giving `hull0` an address (10.77.0.1) makes the host reachable from them as their gateway.
+- **IP forwarding** lets the host route packets from `hull0` out of its real interface. It's off by default on most
+  machines. Writing `1` to `/proc/sys/net/ipv4/ip_forward` changes it host-wide until reboot, as Docker does.
+- **MASQUERADE** (source NAT) rewrites packets leaving the host so they come from the host's own address. The internet
+  answers the host, and conntrack, the kernel's connection tracking, maps each reply back to the right container.
+
+This is Docker's default `bridge` network (`docker0`, 172.17.0.0/16) on a smaller scale. hull uses 10.77.0.0/24,
+which clashes with neither Docker nor Podman (10.88.0.0/16).
+
+### The order of events is the interesting part
+
+```text
+parent (host netns)                                 child: hull init (new netns, blocked on the pipe)
+1. EnsureBridge: hull0, ip_forward, iptables
+2. IPAM: reserve 10.77.0.2
+3. write /run/hull/<name>/{hosts,hostname,resolv.conf}
+4. start the child with CLONE_NEWNET ─────────────► exists, has only `lo` (down), waits for its config
+5. AttachVeth: create the pair, host end on hull0,
+   and the other end created *as eth0* directly
+   inside the child's netns (IFLA_NET_NS_PID)
+6. send the config (address, gateway) ────────────► 7. lo up, 10.77.0.2/24 on eth0, eth0 up,
+                                                        default via 10.77.0.1
+                                                     8. bind-mount the /etc files, pivot_root, exec
+9. wait; on exit: delete the veth, release
+   the address, remove /run/hull/<name>
+```
+
+Step 5 needs the container's network namespace to exist, so it must come after `Start`. Step 7 needs `eth0` to
+exist, so it must come after step 5. The config pipe from chapter 1 is what makes that work: init can't do anything
+until the parent sends the config, so the parent finishes its half first. runc and CNI follow the same pattern: the
+runtime creates the namespace, a CNI plugin wires it up, and only then does the container's process start.
+
+### netlink, from scratch (`internal/netlink`)
+
+`ip link add`, `ip addr add` and `ip route add` don't do anything magic: they send messages to the kernel over a
+netlink socket (`socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE)`). hull speaks that protocol directly. Every message
+looks like this:
+
+```text
+┌ nlmsghdr (16 bytes) ─────────────┐┌ ifinfomsg (16 bytes) ┐┌ attributes ──────────────────────────────┐
+ length │ type=RTM_NEWLINK │ flags │  family │ index │ flags  │ len│IFLA_IFNAME│"hv3f9c2a1b\0"│pad ...
+         flags = REQUEST|ACK|CREATE|EXCL                        len│IFLA_LINKINFO│ nested attributes ...
+```
+
+Attributes are type-length-value records padded to 4 bytes, and they can nest. Creating a veth pair is the
+deepest case:
+
+```text
+IFLA_IFNAME   "hv3f9c2a1b"
+IFLA_LINKINFO
+  IFLA_INFO_KIND  "veth"
+  IFLA_INFO_DATA
+    VETH_INFO_PEER  [ifinfomsg] + IFLA_IFNAME "eth0" + IFLA_NET_NS_PID <child's pid>
+```
+
+With `NLM_F_ACK` set, the kernel always answers with an `NLMSG_ERROR` message whose first four bytes are 0 for
+success or a negative errno (`-EEXIST` when the bridge already exists, which `EnsureBridge` treats as fine).
+
+| hull | the `ip` command it replaces |
+|---|---|
+| `AddBridge("hull0")` | `ip link add hull0 type bridge` |
+| `AddVethPair(host, "eth0", pid)` | `ip link add HOST type veth peer name eth0 netns PID` |
+| `SetMaster(host, "hull0")` | `ip link set HOST master hull0` |
+| `SetUp(name)` | `ip link set NAME up` |
+| `AddAddr("eth0", 10.77.0.2/24)` | `ip addr add 10.77.0.2/24 dev eth0` |
+| `AddDefaultRoute("eth0", 10.77.0.1)` | `ip route add default via 10.77.0.1 dev eth0` |
+| `DeleteLink(name)` | `ip link del NAME` |
+
+Production code uses `github.com/vishvananda/netlink`, which covers the whole API (runc, CNI plugins and Docker all
+use it). hull needs only these few operations, and writing them yourself is the best way to learn what that library
+does.
+
+One detail that bites people: **a netlink socket belongs to the network namespace of the thread that created it.**
+The parent's socket talks to the host's namespace, and init's socket, opened inside the container, talks to the
+container's. That's also how the tests work (see below).
+
+### A new network namespace is darker than you'd think
+
+It contains exactly one interface, `lo`, and **it's down**. Even `ping 127.0.0.1` fails until something brings it
+up, and plenty of programs connect to localhost. That's why `ConfigureContainer` brings `lo` up even with
+`--net none`, and why the first network test checks exactly that.
+
+### IPAM: who gets which address (`ipam.go`)
+
+Each allocated address is a file, `/run/hull/ipam/10.77.0.2`, holding the container's name, created with `O_EXCL`.
+The kernel guarantees that only one process can create a given file, so two containers starting at the same moment
+can't get the same address, with no lock and no daemon. `TestIPAMConcurrent` starts 20 allocations at once to check
+it. The CNI `host-local` IPAM plugin, which many Kubernetes clusters use, works the same way (in
+`/var/lib/cni/networks/<network>/`).
+
+The weakness is also the same: if hull is killed with SIGKILL, it can't release the address. Because `/run` is a
+tmpfs, a reboot clears it.
+
+### NAT, and why Docker can break other bridges
+
+`EnsureBridge` makes sure three iptables rules exist, checking with `iptables -C` first so it can run before every
+container:
+
+```bash
+iptables -t nat    -A POSTROUTING -s 10.77.0.0/24 ! -o hull0 -j MASQUERADE
+iptables -t filter -I FORWARD 1 -i hull0 -j ACCEPT
+iptables -t filter -I FORWARD 1 -o hull0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+```
+
+The FORWARD rules are there because of Docker. When Docker starts, it sets the FORWARD chain's default policy to
+DROP. On a machine with Docker installed, like GitHub's runners, every other bridge stops forwarding traffic, and
+"my containers have no internet" is a very common support question. Putting hull's rules first fixes it for hull0.
+
+hull runs the `iptables` command instead of using a library, which is what Docker has done for years. The modern
+replacement is nftables, which Docker and Podman are moving to.
+
+### DNS: the 127.0.0.53 trap (`etc.go`)
+
+On Ubuntu and other systemd-resolved machines, `/etc/resolv.conf` says `nameserver 127.0.0.53`, a stub resolver on
+the host's loopback. Copy that into a container and DNS fails: inside the container's network namespace, 127.0.0.53
+is the *container's* loopback, and nothing is listening there. `ResolvConf` handles it like Docker does:
+
+1. use the host's file, without its loopback nameservers, if any other nameserver is left
+2. otherwise use `/run/systemd/resolve/resolv.conf`, where systemd-resolved lists the real upstream servers
+3. otherwise fall back to 8.8.8.8 and 8.8.4.4
+
+On GitHub's runners, step 2 is what happens, and the CI test `bridge: the internet, through NAT` resolves
+`example.com` and fetches it.
+
+### /etc/hosts, /etc/hostname, /etc/resolv.conf
+
+hull writes its own copies into `/run/hull/<name>/` and bind-mounts them over the rootfs's files, the way Docker
+does. The rootfs isn't edited, apart from empty placeholder files created as mount points when they're missing, and
+every container gets its own hostname and address in `/etc/hosts`. Creating `/run/hull/<name>` with `Mkdir` (not
+`MkdirAll`) also makes container names unique, cgroup or not.
+
+### A real security bug class: mounting over symlinks
+
+The bind mounts happen *before* `pivot_root`, so paths are resolved against the host's filesystem. Imagine an image
+whose `/etc/resolv.conf` is a symlink to `/etc/shadow`. A naive runtime follows the symlink and bind-mounts the
+container's resolv.conf over the **host's** `/etc/shadow`. Runtimes have shipped this kind of bug: runc's
+CVE-2021-30465 was a race that used symlinks to make a mount land outside the rootfs. runc now resolves such paths
+with its `securejoin` library, which follows symlinks but never lets them leave the rootfs.
+
+`safeMountTarget` is stricter: it walks the path one component at a time with `Lstat` and refuses any symlink on
+the way. `TestSafeMountTarget` checks both a symlinked file and a symlinked `/etc` directory.
+
+### How it's tested
+
+- **netlink, against the real kernel, safely.** `TestBridgeVethAddrRoute` locks its goroutine to an OS thread,
+  calls `unshare(CLONE_NEWNET)` on that thread only, and creates a bridge, a veth pair, addresses and a route there.
+  When the goroutine ends, Go throws the thread away, and the namespace with everything in it disappears. The host's
+  network is never touched. `TestEnsureBridge` does the same, including the sysctl and the iptables rules (commands
+  started from that thread inherit its namespace).
+- **Integration tests** (`integration_net_test.go`) start real containers in all three modes. They serve HTTP from
+  one container and fetch it from the host and from a second container, check that a duplicate `--ip` is refused,
+  that the address, veth and run directory are cleaned up, that the NAT rule exists once, and, in CI, that a
+  container reaches the internet.
+- **A real debugging story.** The first CI run failed on Alpine only: the host and a second container both got empty
+  responses from the web container. The cause wasn't networking. Alpine's busybox doesn't include `httpd`; Alpine
+  moved it to a separate `busybox-extras` package, so the server never started. The test now skips when the rootfs
+  has no `httpd`, the busybox job still covers it, and the web container's output is logged on failure so the next
+  surprise is quicker to read.
+
+### Not done yet
+
+- **Port publishing** (`-p 8080:80`): a DNAT rule in `PREROUTING` (and in `OUTPUT` for connections from the host
+  itself), plus a FORWARD accept. A good exercise.
+- **IPv6**, **user-defined networks**, and removing `hull0` when no container uses it.
+- **Rootless networking**: without root you can't create a veth on the host. Rootless Podman uses user-mode
+  networking (slirp4netns or pasta) for this. That belongs with rootless mode in chapter 6.
+
+### See it yourself
+
+```bash
+make build rootfs
+
+# none: loopback only
+sudo ./bin/hull run ./rootfs /bin/sh -c 'cat /proc/net/dev; ip addr'
+
+# bridge: a web server, reached from the host
+sudo ./bin/hull run --net bridge --name web --ip 10.77.0.50 ./rootfs /bin/sh -c \
+  'mkdir -p /www && echo hello > /www/index.html && httpd -f -p 8080 -h /www & sleep 60' &
+curl http://10.77.0.50:8080/
+
+# while it runs, look at the plumbing from the host
+ip link show master hull0           # the host ends of the veth pairs
+bridge link                         # the same, from the bridge's side
+ls /run/hull/ipam/ /run/hull/web/   # allocated addresses, generated /etc files
+sudo iptables -t nat -S POSTROUTING
+sudo conntrack -L | grep 10.77      # NAT translations, if conntrack-tools is installed
+
+# inside: route, DNS, the internet
+sudo ./bin/hull run --net bridge ./rootfs /bin/sh -c 'ip route; cat /etc/resolv.conf; wget -qO- http://example.com | head -3'
+```
+
+### Questions you should be able to answer
+
+1. **What does a brand-new network namespace contain?** Only `lo`, and it's down: even `ping 127.0.0.1` fails until
+   it's brought up.
+2. **What's a veth pair, and why does a container need one?** A virtual cable between two interfaces. A network
+   namespace starts with no connection to anything, so one end goes into the container as `eth0` and the other end
+   stays on the host, usually on a bridge.
+3. **Walk a packet from a container to the internet.** The container's default route sends it to the bridge
+   (10.77.0.1). The host routes it, which needs `ip_forward=1`, out of its real interface. MASQUERADE in `nat
+   POSTROUTING` rewrites the source to the host's address. conntrack remembers the mapping and rewrites the reply
+   back to the container.
+4. **DNS works on the host but not in a container on Ubuntu. Why?** `/etc/resolv.conf` points at systemd-resolved's
+   stub on 127.0.0.53, which is the host's loopback. In the container's namespace that address is the container's
+   own loopback, where nothing listens.
+5. **After installing Docker, containers on another bridge lose internet access. Why?** Docker sets the FORWARD
+   chain's policy to DROP. You need explicit FORWARD accept rules for the other bridge, or Docker's `DOCKER-USER`
+   chain.
+6. **How does an IPAM plugin avoid handing out the same address twice without a lock?** One file per address,
+   created with `O_EXCL`: the kernel lets only one creator win.
+7. **Why must the veth pair exist before the container configures its network, and how does hull make sure?** Init
+   configures `eth0`, so it has to be there first. Init blocks reading its config pipe, and the parent creates the
+   veth before sending the config.
+8. **What's dangerous about bind-mounting to a path inside an untrusted image?** If the path contains a symlink, it
+   can be resolved on the host and the mount can land outside the rootfs, for example over `/etc/shadow`. Resolve
+   paths safely (securejoin) or refuse symlinks.
+9. **How would you implement `-p 8080:80`?** A DNAT rule in `nat PREROUTING` (and `nat OUTPUT` for local
+   connections) from host port 8080 to 10.77.0.X:80, plus a FORWARD accept for the translated traffic.
+
+### Next
+
+Chapter 5: images. overlayfs layers, a writable layer per container, and `hull pull` to fetch images from a
+registry like Docker Hub.
