@@ -17,6 +17,17 @@ import (
 	"github.com/captainmo1/hull/internal/network"
 )
 
+// hasProgram reports whether the rootfs has an executable called name in
+// one of the usual directories.
+func hasProgram(rootfs, name string) bool {
+	for _, dir := range []string{"bin", "sbin", "usr/bin", "usr/sbin"} {
+		if _, err := os.Stat(filepath.Join(rootfs, dir, name)); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
 // interfaces lists the interface names in a /proc/net/dev listing.
 func interfaces(procNetDev string) []string {
 	var names []string
@@ -76,13 +87,25 @@ func TestNetwork(t *testing.T) {
 
 	t.Run("bridge: reachable from the host and from other containers", func(t *testing.T) {
 		const name, ip = "hull-it-web", "10.77.0.50"
+		if !hasProgram(rootfs, "httpd") {
+			// Alpine moved httpd out of busybox into busybox-extras. The
+			// busybox rootfs job covers this test.
+			t.Skip("this rootfs has no httpd")
+		}
 		// PID 1 is the shell, which exits after 6s; the kernel then kills
 		// httpd, and hull cleans up. (httpd as PID 1 would ignore SIGTERM.)
 		web := exec.Command(bin, "run", "--net", "bridge", "--name", name, "--ip", ip, rootfs, "/bin/sh", "-c",
 			"mkdir -p /tmp/www && echo hello from hull > /tmp/www/index.html && httpd -f -p 8080 -h /tmp/www & sleep 6")
+		var webOut strings.Builder
+		web.Stdout, web.Stderr = &webOut, &webOut
 		if err := web.Start(); err != nil {
 			t.Fatal(err)
 		}
+		defer func() {
+			if t.Failed() {
+				t.Logf("web container output: %q", webOut.String())
+			}
+		}()
 
 		// From the host, through hull0.
 		var body string
