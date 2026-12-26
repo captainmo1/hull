@@ -108,10 +108,11 @@ func TestContainer(t *testing.T) {
 
 	t.Run("old root is gone", func(t *testing.T) {
 		// After pivot_root and the unmount, the mount table should hold
-		// only what hull mounted: "/", "/proc", and /dev with its parts.
+		// only what hull mounted: "/", "/proc", /dev with its parts, and
+		// the generated /etc files.
 		// Nothing from the host's mount table may be left.
 		got, _ := hullRun(t, bin, rootfs, "cut -d' ' -f5 /proc/self/mountinfo | sort | tr '\\n' ' '")
-		want := "/ /dev /dev/full /dev/mqueue /dev/null /dev/pts /dev/random /dev/shm /dev/tty /dev/urandom /dev/zero /proc"
+		want := "/ /dev /dev/full /dev/mqueue /dev/null /dev/pts /dev/random /dev/shm /dev/tty /dev/urandom /dev/zero /etc/hostname /etc/hosts /proc"
 		// /dev/tty is skipped on hosts that don't have one.
 		if got != want && got != strings.Replace(want, " /dev/tty", "", 1) {
 			t.Errorf("mount points = %q, want %q", got, want)

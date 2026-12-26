@@ -27,6 +27,10 @@ Flags for run:
   --cpus number       CPU limit, e.g. 0.5 or 2
   --pids number       most processes and threads at once (min 16)
   --stats             print CPU time, peak memory and OOM kills on exit
+  --net mode          none (default): own network, loopback only
+                      bridge: eth0 on the hull0 bridge, NAT to the outside
+                      host: share the host's network
+  --ip address        a specific address with --net bridge, e.g. 10.77.0.50
 
 --memory, --cpus, --pids and --stats need cgroup v2.
 
@@ -83,6 +87,8 @@ func cmdRun(args []string) int {
 	fs.StringVar(&opts.CPUs, "cpus", "", "CPU limit")
 	fs.Int64Var(&opts.Pids, "pids", 0, "process and thread limit")
 	fs.BoolVar(&opts.Stats, "stats", false, "print resource usage on exit")
+	fs.StringVar(&opts.Net, "net", "none", "network mode: none, bridge or host")
+	fs.StringVar(&opts.IP, "ip", "", "address on the bridge")
 
 	// flag stops parsing at the first non-flag argument, so in
 	// `hull run --hostname box ./rootfs ls -l` the "-l" goes to ls, not hull.

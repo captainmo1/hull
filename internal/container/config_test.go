@@ -120,3 +120,25 @@ func TestNewConfigNameAndLimits(t *testing.T) {
 		}
 	}
 }
+
+func TestNewConfigNetwork(t *testing.T) {
+	dir := t.TempDir()
+	cfg, err := NewConfig([]string{dir, "/bin/sh"}, Options{Hostname: "box"})
+	if err != nil || cfg.Network.Mode != NetNone {
+		t.Fatalf("default network = %+v, %v; want none", cfg.Network, err)
+	}
+	cfg, err = NewConfig([]string{dir, "/bin/sh"}, Options{Hostname: "box", Net: "bridge", IP: "10.77.0.50"})
+	if err != nil || cfg.Network.Mode != NetBridge || cfg.Network.RequestedIP != "10.77.0.50" {
+		t.Errorf("bridge with --ip = %+v, %v", cfg.Network, err)
+	}
+	for _, opts := range []Options{
+		{Hostname: "box", Net: "overlay"},
+		{Hostname: "box", Net: "none", IP: "10.77.0.50"},
+		{Hostname: "box", Net: "bridge", IP: "not-an-ip"},
+		{Hostname: "box", Net: "bridge", IP: "fd00::1"},
+	} {
+		if _, err := NewConfig([]string{dir, "/bin/sh"}, opts); err == nil {
+			t.Errorf("NewConfig(%+v) succeeded, want an error", opts)
+		}
+	}
+}

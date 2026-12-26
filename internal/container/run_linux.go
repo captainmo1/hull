@@ -4,12 +4,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 
 	"github.com/captainmo1/hull/internal/cgroups"
+	"github.com/captainmo1/hull/internal/network"
 )
 
 // InitArg is the argv[1] hull gives itself when it re-executes as the
@@ -23,9 +27,8 @@ const InitArg = "init"
 //	CLONE_NEWNS   own mount table, so pivot_root and /proc don't touch the host
 //	CLONE_NEWIPC  own System V IPC objects and POSIX message queues
 //
-// The network namespace (CLONE_NEWNET) comes in step 4, together with
-// a veth pair, because an empty network namespace has only a loopback
-// device, and that device starts out down.
+// The network namespace (CLONE_NEWNET) is added per container in Run,
+// because --net host leaves it out.
 const namespaces = syscall.CLONE_NEWUTS |
 	syscall.CLONE_NEWPID |
 	syscall.CLONE_NEWNS |
@@ -69,13 +72,31 @@ func Run(cfg *Config) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("create init pipe: %w", err)
 	}
+	// Closing twice is harmless, so these cover every early return below.
+	defer r.Close()
+	defer w.Close()
+
+	// /run/hull/<name> holds this container's generated files. Creating it
+	// with Mkdir (not MkdirAll) also makes names unique: a second
+	// container with the same name fails here.
+	runDir := filepath.Join(runRoot, cfg.Name)
+	if err := os.MkdirAll(runRoot, 0o755); err != nil {
+		return 0, err
+	}
+	if err := os.Mkdir(runDir, 0o755); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return 0, fmt.Errorf("a container named %q is already running (or %s was left behind)", cfg.Name, runDir)
+		}
+		return 0, err
+	}
+	defer os.RemoveAll(runDir)
 
 	cmd := exec.Command("/proc/self/exe", InitArg)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	cmd.ExtraFiles = []*os.File{r}
 	cmd.Env = containerEnv()
 	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Cloneflags: namespaces,
+		Cloneflags: namespaces | netNamespace(cfg),
 		// If hull dies, the kernel sends SIGKILL to the container, so we
 		// never leave an orphaned container running. Caveat: Pdeathsig
 		// fires when the *thread* that started the child exits, not the
@@ -88,8 +109,6 @@ func Run(cfg *Config) (int, error) {
 	var cg *cgroups.Cgroup
 	if cfg.NeedsCgroup() {
 		if cg, err = createCgroup(cfg); err != nil {
-			r.Close()
-			w.Close()
 			return 0, err
 		}
 		defer func() {
@@ -99,8 +118,6 @@ func Run(cfg *Config) (int, error) {
 		}()
 		fd, err := cg.Open()
 		if err != nil {
-			r.Close()
-			w.Close()
 			return 0, err
 		}
 		defer fd.Close()
@@ -112,17 +129,49 @@ func Run(cfg *Config) (int, error) {
 		cmd.SysProcAttr.CgroupFD = int(fd.Fd())
 	}
 
+	// Networking, part 1 (before the container exists): the bridge, an
+	// address, and the /etc files. See walkthrough chapter 4.
+	if cfg.Network.Mode == NetBridge {
+		release, err := allocateAddress(cfg)
+		if err != nil {
+			return 0, err
+		}
+		defer release()
+	}
+	var ip net.IP
+	if cfg.Network.Addr != "" {
+		ip, _, _ = net.ParseCIDR(cfg.Network.Addr)
+	}
+	etc, err := network.EtcFiles(runDir, cfg.Hostname, ip, cfg.Network.Mode != NetNone)
+	if err != nil {
+		return 0, fmt.Errorf("write /etc files: %w", err)
+	}
+	cfg.EtcFiles = etc
+
 	if err := cmd.Start(); err != nil {
-		r.Close()
-		w.Close()
 		return 0, fmt.Errorf("start init: %w", err)
 	}
 	// The child has its own copy of the read end now. Close ours, or the
 	// child would never see EOF if we died mid-write.
 	r.Close()
 
+	// Networking, part 2: the container's network namespace exists now
+	// (it's its init's), but init is still blocked reading the pipe. So we
+	// can plug in the veth pair before it configures eth0.
+	if cfg.Network.Mode == NetBridge {
+		if err := network.AttachVeth(cfg.Name, cmd.Process.Pid); err != nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			return 0, err
+		}
+		defer func() {
+			if err := network.DetachVeth(cfg.Name); err != nil {
+				fmt.Fprintf(os.Stderr, "hull: %v\n", err)
+			}
+		}()
+	}
+
 	if err := json.NewEncoder(w).Encode(cfg); err != nil {
-		w.Close()
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		return 0, fmt.Errorf("send config to init: %w", err)
@@ -137,6 +186,42 @@ func Run(cfg *Config) (int, error) {
 		report(cfg, cg)
 	}
 	return code, err
+}
+
+// runRoot holds one directory per running container.
+const runRoot = "/run/hull"
+
+// netNamespace returns CLONE_NEWNET unless the container shares the
+// host's network.
+func netNamespace(cfg *Config) uintptr {
+	if cfg.Network.Mode == NetHost {
+		return 0
+	}
+	return syscall.CLONE_NEWNET
+}
+
+// allocateAddress prepares the bridge and reserves the container's
+// address. The returned function gives the address back.
+func allocateAddress(cfg *Config) (release func(), err error) {
+	if err := network.EnsureBridge(); err != nil {
+		return nil, err
+	}
+	var want net.IP
+	if cfg.Network.RequestedIP != "" {
+		want = net.ParseIP(cfg.Network.RequestedIP)
+	}
+	ipam := network.NewIPAM(network.DefaultIPAMDir)
+	addr, err := ipam.Allocate(cfg.Name, want)
+	if err != nil {
+		return nil, fmt.Errorf("allocate an address: %w", err)
+	}
+	cfg.Network.Addr = addr.String()
+	cfg.Network.Gateway = network.Gateway().String()
+	return func() {
+		if err := ipam.Release(addr.IP); err != nil {
+			fmt.Fprintf(os.Stderr, "hull: release %s: %v\n", addr.IP, err)
+		}
+	}, nil
 }
 
 // createCgroup checks that the machine has cgroup v2 and makes the

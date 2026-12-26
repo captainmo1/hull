@@ -3,14 +3,33 @@ package container
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"syscall"
+
+	"github.com/captainmo1/hull/internal/network"
 )
 
 // initPipeFd is where init finds the config pipe: ExtraFiles[0] in the
 // parent always becomes file descriptor 3 in the child.
 const initPipeFd = 3
+
+// configureNetwork runs network.ConfigureContainer with the address the
+// parent allocated, or with none for --net none (loopback only).
+func configureNetwork(n NetConfig) error {
+	var addr *net.IPNet
+	var gw net.IP
+	if n.Mode == NetBridge {
+		ip, subnet, err := net.ParseCIDR(n.Addr)
+		if err != nil {
+			return fmt.Errorf("container address %q: %w", n.Addr, err)
+		}
+		addr = &net.IPNet{IP: ip, Mask: subnet.Mask}
+		gw = net.ParseIP(n.Gateway)
+	}
+	return network.ConfigureContainer(addr, gw)
+}
 
 // Init runs inside the new namespaces as PID 1. It reads the config from
 // the parent, sets up the container, and then replaces itself with the
@@ -36,7 +55,16 @@ func Init() error {
 		return fmt.Errorf("sethostname: %w", err)
 	}
 
-	if err := setupRootfs(cfg.Rootfs); err != nil {
+	// Inside our own network namespace, finish the network setup: lo up,
+	// and with --net bridge the address and default route on eth0, which
+	// the parent created for us before it sent the config.
+	if cfg.Network.Mode != NetHost {
+		if err := configureNetwork(cfg.Network); err != nil {
+			return err
+		}
+	}
+
+	if err := setupRootfs(cfg.Rootfs, cfg.EtcFiles); err != nil {
 		return err
 	}
 

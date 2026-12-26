@@ -48,4 +48,4 @@ jobs:
         if: matrix.rootfs == 'alpine'
         run: make rootfs-alpine
       - name: integration tests
-        run: make integration
+        run: make integration HULL_TEST_INTERNET=1

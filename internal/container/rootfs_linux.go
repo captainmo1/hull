@@ -1,15 +1,21 @@
 package container
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"path/filepath"
+	"sort"
+	"strings"
 	"syscall"
 )
 
-// setupRootfs makes rootfs the container's "/" and mounts /proc. It must
-// run inside a new mount namespace (CLONE_NEWNS); otherwise it would
-// rearrange the host's mounts.
-func setupRootfs(rootfs string) error {
+// setupRootfs makes rootfs the container's "/", builds /dev, bind-mounts
+// the generated /etc files and mounts /proc. It must run inside a new
+// mount namespace (CLONE_NEWNS); otherwise it would rearrange the host's
+// mounts.
+func setupRootfs(rootfs string, etcFiles map[string]string) error {
 	// 1. Stop mount events from propagating back to the host.
 	//
 	// A new mount namespace starts as a copy of the parent's, and on
@@ -33,12 +39,18 @@ func setupRootfs(rootfs string) error {
 		return err
 	}
 
-	// 4. Swap roots. See pivotRoot below.
+	// 4. Bind-mount the generated /etc files, also before pivot_root:
+	// the parent wrote them on the host, in /run/hull/<name>.
+	if err := bindEtcFiles(rootfs, etcFiles); err != nil {
+		return err
+	}
+
+	// 5. Swap roots. See pivotRoot below.
 	if err := pivotRoot(rootfs); err != nil {
 		return err
 	}
 
-	// 5. Mount a fresh procfs. procfs shows the processes of the PID
+	// 6. Mount a fresh procfs. procfs shows the processes of the PID
 	// namespace it was mounted from, which is now ours, so `ps` inside the
 	// container only sees the container's processes, starting at PID 1.
 	if err := os.MkdirAll("/proc", 0o555); err != nil {
@@ -91,4 +103,66 @@ func pivotRoot(rootfs string) error {
 		return fmt.Errorf("chdir to new root: %w", err)
 	}
 	return nil
+}
+
+// bindEtcFiles bind-mounts each host file over its path in the rootfs,
+// in a fixed order.
+func bindEtcFiles(rootfs string, files map[string]string) error {
+	targets := make([]string, 0, len(files))
+	for t := range files {
+		targets = append(targets, t)
+	}
+	sort.Strings(targets)
+	for _, target := range targets {
+		dst, err := safeMountTarget(rootfs, target)
+		if err != nil {
+			return err
+		}
+		if err := syscall.Mount(files[target], dst, "", syscall.MS_BIND, ""); err != nil {
+			return fmt.Errorf("bind %s: %w", target, err)
+		}
+	}
+	return nil
+}
+
+// safeMountTarget returns the path of target inside rootfs, creating the
+// file (and its directories) if missing, and refuses any symlink on the
+// way.
+//
+// Why so careful: this runs before pivot_root, so a symlink is resolved
+// against the *host's* filesystem. A malicious image with
+// /etc/resolv.conf -> /etc/shadow would make us mount over the host's
+// /etc/shadow. Real runtimes have shipped exactly this kind of bug;
+// runc resolves such paths with its securejoin library, which follows
+// symlinks but never lets them leave the rootfs. hull is stricter and
+// just refuses.
+func safeMountTarget(rootfs, target string) (string, error) {
+	parts := strings.Split(strings.Trim(filepath.Clean(target), "/"), "/")
+	cur := rootfs
+	for i, part := range parts {
+		cur = filepath.Join(cur, part)
+		last := i == len(parts)-1
+		fi, err := os.Lstat(cur)
+		switch {
+		case errors.Is(err, fs.ErrNotExist) && !last:
+			if err := os.Mkdir(cur, 0o755); err != nil {
+				return "", err
+			}
+		case errors.Is(err, fs.ErrNotExist) && last:
+			f, err := os.OpenFile(cur, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+			if err != nil {
+				return "", err
+			}
+			f.Close()
+		case err != nil:
+			return "", err
+		case fi.Mode()&fs.ModeSymlink != 0:
+			return "", fmt.Errorf("refusing to mount over %s: it is a symlink in the rootfs, and could point outside it", strings.TrimPrefix(cur, rootfs))
+		case last && !fi.Mode().IsRegular():
+			return "", fmt.Errorf("refusing to mount over %s: not a regular file", target)
+		case !last && !fi.IsDir():
+			return "", fmt.Errorf("%s in the rootfs is not a directory", strings.TrimPrefix(cur, rootfs))
+		}
+	}
+	return cur, nil
 }

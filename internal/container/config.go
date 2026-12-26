@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 
@@ -33,6 +34,29 @@ type Config struct {
 	Resources cgroups.Resources `json:"resources"`
 	// Stats asks the parent to print what the container used when it exits.
 	Stats bool `json:"stats"`
+	// Network is how the container is connected. See NetConfig.
+	Network NetConfig `json:"network"`
+	// EtcFiles maps files inside the container (/etc/hosts...) to files
+	// on the host that are bind-mounted over them. The parent writes them.
+	EtcFiles map[string]string `json:"etc_files,omitempty"`
+}
+
+// Network modes for --net.
+const (
+	NetNone   = "none"   // own network namespace, loopback only (the default)
+	NetHost   = "host"   // no network namespace: the host's interfaces
+	NetBridge = "bridge" // own namespace, eth0 on the hull0 bridge, NAT to the outside
+)
+
+// NetConfig is the container's network setup.
+type NetConfig struct {
+	Mode string `json:"mode"`
+	// RequestedIP is --ip, if given (bridge only).
+	RequestedIP string `json:"requested_ip,omitempty"`
+	// Addr and Gateway are filled in by the parent once it has allocated
+	// an address, e.g. "10.77.0.2/24" and "10.77.0.1".
+	Addr    string `json:"addr,omitempty"`
+	Gateway string `json:"gateway,omitempty"`
 }
 
 // Options are the `hull run` flags, before validation.
@@ -43,6 +67,8 @@ type Options struct {
 	CPUs     string // e.g. "1.5", empty for no limit
 	Pids     int64  // 0 for no limit
 	Stats    bool
+	Net      string // none (default), host or bridge
+	IP       string // a specific address on the bridge, e.g. 10.77.0.50
 }
 
 // NeedsCgroup reports whether the container needs its own cgroup.
@@ -100,6 +126,11 @@ func NewConfig(positional []string, opts Options) (*Config, error) {
 	}
 	res.PidsMax = opts.Pids
 
+	netcfg, err := newNetConfig(opts.Net, opts.IP)
+	if err != nil {
+		return nil, err
+	}
+
 	return &Config{
 		Rootfs:    rootfs,
 		Args:      positional[1:],
@@ -107,7 +138,28 @@ func NewConfig(positional []string, opts Options) (*Config, error) {
 		Name:      name,
 		Resources: res,
 		Stats:     opts.Stats,
+		Network:   netcfg,
 	}, nil
+}
+
+func newNetConfig(mode, ip string) (NetConfig, error) {
+	if mode == "" {
+		mode = NetNone
+	}
+	switch mode {
+	case NetNone, NetHost, NetBridge:
+	default:
+		return NetConfig{}, fmt.Errorf("--net %q: want none, host or bridge", mode)
+	}
+	if ip != "" {
+		if mode != NetBridge {
+			return NetConfig{}, errors.New("--ip only works with --net bridge")
+		}
+		if parsed := net.ParseIP(ip); parsed == nil || parsed.To4() == nil {
+			return NetConfig{}, fmt.Errorf("--ip %q is not an IPv4 address", ip)
+		}
+	}
+	return NetConfig{Mode: mode, RequestedIP: ip}, nil
 }
 
 // randomName returns 12 random hex characters, like a short Docker ID.
