@@ -26,6 +26,18 @@ $ sudo ./bin/hull run --cpus 0.5 --stats ./rootfs /bin/sh -c "timeout 2 sh -c 'w
 hull: stats: cpu 1.03s, memory peak 1.2MiB, oom kills 0
 ```
 
+Run it from an image instead of a directory, so every container gets its own writable layer:
+
+```console
+$ tar -C rootfs -czf rootfs.tar.gz . && sudo ./bin/hull import base:v1 rootfs.tar.gz
+imported base:v1 (1 layer(s))
+  sha256:5966c3a7f452890099cf0f865c3c8686c3547307c3279ad7db9b29eb7ae649c0
+$ sudo ./bin/hull run base:v1 /bin/sh -c 'rm /bin/ls; echo note > /note'
+$ sudo ./bin/hull run base:v1 /bin/sh -c 'ls /bin/ls /note'
+ls: /note: No such file or directory
+/bin/ls
+```
+
 And give it a network of its own:
 
 ```console
@@ -44,9 +56,11 @@ online
    detaches the old root, mounts a fresh `/proc` and `execve`s your command, which becomes PID 1.
 4. With `--memory`, `--cpus` or `--pids`, the child is created directly inside its own cgroup
    (`/sys/fs/cgroup/hull/<name>`) with `CLONE_INTO_CGROUP`.
-5. Every container gets its own network namespace. With `--net bridge`, hull plugs a veth pair into the `hull0`
+5. Started from an image, the container gets an overlayfs mount of the image's layers under its own writable
+   layer, mounted inside its mount namespace and discarded on exit.
+6. Every container gets its own network namespace. With `--net bridge`, hull plugs a veth pair into the `hull0`
    bridge before init starts, through a small hand-written netlink client, and NATs outbound traffic.
-6. The parent forwards termination signals, reports OOM kills, cleans up the cgroup, veth and address, and exits with
+7. The parent forwards termination signals, reports OOM kills, cleans up the cgroup, veth and address, and exits with
    the container's exit code (128+N for signal N, 127 for command not found).
 
 ## Roadmap
@@ -55,7 +69,8 @@ online
 - [x] Minimal `/dev` (tmpfs, bind-mounted devices, own devpts, shm, mqueue), Alpine rootfs
 - [x] cgroups v2 limits: `--memory`, `--cpus`, `--pids`, `--stats`, OOM reporting, cleanup
 - [x] Networking: own network namespace, `--net none|bridge|host`, veth pair, bridge, NAT, IPAM, DNS, hand-written netlink
-- [ ] overlayfs image layers and `hull pull` from OCI registries
+- [x] Images: layer store, safe layer unpacking, OCI whiteouts, overlayfs, `hull import`, `hull images`
+- [ ] `hull pull` from OCI registries (Docker Hub)
 - [ ] Hardening: capabilities, `no_new_privs`, seccomp, eBPF device filter, rootless mode with user namespaces
 - [ ] Release builds
 

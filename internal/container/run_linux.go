@@ -61,7 +61,7 @@ func containerEnv() []string {
 // small C constructor (nsexec) that runs before the Go runtime starts.
 func Run(cfg *Config) (int, error) {
 	if os.Geteuid() != 0 {
-		// Rootless containers need user namespaces. That's step 6.
+		// Rootless containers need user namespaces. That's chapter 7.
 		return 0, errors.New("hull needs root for now (try sudo)")
 	}
 

@@ -48,7 +48,7 @@ func setupDev(rootfs string) error {
 	// 2. Device nodes. We bind-mount each one from the host instead of
 	// calling mknod(2). mknod needs CAP_MKNOD and doesn't work at all
 	// inside a user namespace, which we'll want for rootless mode in
-	// chapter 6. A bind mount of /dev/null is the very same device.
+	// chapter 7. A bind mount of /dev/null is the very same device.
 	// (runc uses mknod when it can, and falls back to bind mounts.)
 	for _, name := range devices {
 		host := "/dev/" + name

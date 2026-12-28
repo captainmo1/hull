@@ -9,6 +9,7 @@ Read the chapter, then read the files it points to. The comments in the code are
 - [Chapter 2: a minimal /dev and a real distribution](#chapter-2-a-minimal-dev-and-a-real-distribution)
 - [Chapter 3: resource limits with cgroups v2](#chapter-3-resource-limits-with-cgroups-v2)
 - [Chapter 4: networking from scratch](#chapter-4-networking-from-scratch)
+- [Chapter 5: images, layers and overlayfs](#chapter-5-images-layers-and-overlayfs)
 
 ---
 
@@ -104,7 +105,7 @@ isn't useful until we wire up a veth pair.
 **Why not `chroot`?** `chroot` only changes how one process resolves `/`. The old root stays mounted and reachable,
 and a root process can break out with a second `chroot` and enough `..`. `pivot_root` changes the root of the whole
 mount namespace, and once the old root is unmounted, there's nothing to escape to. (User namespaces and capabilities
-in chapter 6 close the remaining doors.)
+in chapter 7 close the remaining doors.)
 
 ### PID 1 is special
 
@@ -227,7 +228,7 @@ whatever the rootfs shipped in its own `/dev` is hidden underneath. The integrat
 **Bind mounts instead of mknod.** You can create a device node with `mknod(2)` if you know its major and minor
 numbers (`/dev/null` is 1,3). That needs CAP_MKNOD, and inside a user namespace the kernel refuses it outright,
 because a device node created there would let an unprivileged user reach real hardware. A bind mount of the host's
-`/dev/null` *is* the same device and works in both cases, which matters for rootless mode in chapter 6. runc does
+`/dev/null` *is* the same device and works in both cases, which matters for rootless mode in chapter 7. runc does
 both: mknod when it can, bind mounts when it's in a user namespace.
 
 **devpts with `newinstance`.** Without it, the container would share the host's set of pseudo-terminals, and
@@ -247,9 +248,9 @@ container's own (empty) set.
 A root process in the container still has CAP_MKNOD, so it could run `mknod /tmp/disk b 8 0` and open the host's
 first SCSI disk through it. Two things close that door, and both are coming:
 
-- the **device cgroup controller** (chapter 3): the kernel refuses to open any device not on an allow list, whatever
+- the **device cgroup controller** (chapter 7): the kernel refuses to open any device not on an allow list, whatever
   the node's permissions say. On cgroup v2 it's an eBPF program attached to the cgroup.
-- **dropping capabilities** (chapter 6): without CAP_MKNOD, mknod fails.
+- **dropping capabilities** (chapter 7): without CAP_MKNOD, mknod fails.
 
 That layering, a filesystem view *and* a kernel-enforced rule, is how real runtimes work. Namespaces decide what a
 process can *see*. cgroups and capabilities decide what it can *do*.
@@ -304,7 +305,7 @@ ls /dev/sda /dev/nvme0n1   # No such file or directory
    could open a host terminal like `/dev/pts/0` and inject input into it.
 5. **A root process in the container runs `mknod /tmp/sda b 8 0`. What stops it from reading the host's disk?**
    With hull today, nothing. In Docker, two things do: the device cgroup allow list, and CAP_MKNOD being dropped.
-   (Chapters 3 and 6.)
+   (Both come in chapter 7.)
 6. **You verify a download against a .sha256 file from the same server. What does that protect against?**
    Corruption, not tampering. For tampering you need a hash or signature that comes from somewhere the attacker
    doesn't control.
@@ -445,7 +446,7 @@ checks the directory is gone after exit.
 
 Chapter 2 ended with the open `mknod` hole. On cgroup v1 the device controller was a file (`devices.allow`). On v2
 it's an eBPF program of type `BPF_PROG_TYPE_CGROUP_DEVICE` attached to the cgroup, which allows or denies each
-device open. That needs a small eBPF program and a loader, so it moves to chapter 6 along with capabilities.
+device open. That needs a small eBPF program and a loader, so it moves to chapter 7 along with capabilities.
 
 ### See it yourself
 
@@ -701,7 +702,7 @@ the way. `TestSafeMountTarget` checks both a symlinked file and a symlinked `/et
   itself), plus a FORWARD accept. A good exercise.
 - **IPv6**, **user-defined networks**, and removing `hull0` when no container uses it.
 - **Rootless networking**: without root you can't create a veth on the host. Rootless Podman uses user-mode
-  networking (slirp4netns or pasta) for this. That belongs with rootless mode in chapter 6.
+  networking (slirp4netns or pasta) for this. That belongs with rootless mode in chapter 7.
 
 ### See it yourself
 
@@ -757,5 +758,189 @@ sudo ./bin/hull run --net bridge ./rootfs /bin/sh -c 'ip route; cat /etc/resolv.
 
 ### Next
 
-Chapter 5: images. overlayfs layers, a writable layer per container, and `hull pull` to fetch images from a
-registry like Docker Hub.
+Chapter 5: images. Layers, overlayfs, and a writable layer per container.
+
+---
+
+## Chapter 5: images, layers and overlayfs
+
+**Files:** `internal/image/unpack_linux.go` → `internal/image/store.go` → `resolveRoot` in
+`internal/container/config.go` → the overlay part of `Run` → `mountOverlay` in `internal/container/rootfs_linux.go`
+→ `cmdImport` and `cmdImages` in `cmd/hull/main.go`
+
+### What an image actually is
+
+Until now every container ran straight out of a directory, so two containers from the same rootfs wrote into the
+same files. An **image** fixes that, and it's simpler than it sounds:
+
+- a list of **layers**, each a tar archive of files added, changed or deleted compared to the layers below it
+- a small JSON **config**: default command, environment, working directory (hull adds this with `hull pull`)
+
+`FROM alpine` is the base layer. Each `RUN`, `COPY` or `ADD` in a Dockerfile adds a layer on top. Running a
+container means stacking those layers and adding one more, empty and writable, that belongs to that container only.
+
+### On disk (`internal/image/store.go`)
+
+```text
+/var/lib/hull/                       (HULL_ROOT overrides it)
+├── layers/sha256/27a013a6c05d…/     one unpacked layer, never modified after import
+├── images/base/test.json            {"layers": ["sha256:27a0…", …]}  bottom first
+└── containers/197b226faa59/         exists only while the container runs
+    ├── upper/                       the container's writes
+    ├── work/                        overlayfs's scratch space
+    └── merged/                      the mount point that becomes "/"
+```
+
+Layers are named by the **SHA-256 of the layer blob**, exactly as registries name them. That's called content
+addressing, and it gives you two things for free:
+
+- **Deduplication.** Two images built `FROM alpine` share the same base layer, and it's stored once. The test
+  `layers are shared, not copied` imports two images that share a layer and checks only 3 layers are stored, not 4.
+- **Integrity.** If the bytes change, the name changes. Next chapter, `hull pull` will check every download against
+  the digest in the image manifest.
+
+`ImportLayer` unpacks into a `tmp-` directory and renames it into place only at the end, so a half-unpacked layer
+never has a real name. If something fails, the temporary directory is removed (`TestImportLayerFailureLeavesNothing`).
+
+### overlayfs: how the layers become one filesystem
+
+```text
+             merged/  ← what the container sees as "/"
+   ┌─────────────────────────────────────────────┐
+   │ upper/   (read-write, this container only)  │  /note            /bin/ls (whiteout)
+   ├─────────────────────────────────────────────┤
+   │ layer 3  (read-only)                        │  /data (opaque)   /srv/remove (whiteout)
+   │ layer 2  (read-only)                        │  /srv/keep /srv/remove /data/old1
+   │ layer 1  (read-only)                        │  /bin/ls /bin/sh /etc/...
+   └─────────────────────────────────────────────┘
+```
+
+```go
+mount("overlay", merged, "overlay", 0,
+      "lowerdir=layer3:layer2:layer1,upperdir=upper,workdir=work")
+```
+
+- **Lookups go top-down.** The first layer that has a path wins. That's why `lowerdir` lists layers **top first**,
+  the reverse of image order, and why `mountOverlay` reverses the list.
+- **Writes always go to `upper`.** Changing a file that lives in a lower layer triggers a **copy-up**: the whole
+  file is copied into `upper` first, then changed. Appending one line to a 2 GB file in an image copies 2 GB. That's
+  why databases keep their data in volumes, not in the container's layer.
+- **Deleting a lower file creates a whiteout** in `upper`: a character device with device number 0/0 and the same
+  name, meaning "pretend this isn't there". The file still exists in the image.
+- **An opaque directory** (the `trusted.overlay.opaque=y` xattr) hides everything below it in lower layers, which is
+  how a layer replaces a whole directory.
+
+The layers are never written to, so any number of containers can share them safely. The test `writes stay in the
+container` writes a file and deletes `/bin/ls` in one container, then checks a second container and the layer on
+disk see neither change.
+
+### Why the overlay is mounted inside the container
+
+Docker mounts each container's overlay in the host's mount namespace (you can see them under
+`/var/lib/docker/overlay2/*/merged`). If the daemon crashes, those mounts stay behind.
+
+hull's init mounts the overlay *inside* the container's own mount namespace, right after making the mounts private
+(step 1b in `setupRootfs`). When the container's last process exits, the namespace is destroyed and the kernel
+unmounts the overlay. The parent only creates and removes the directories. If hull is killed, the worst case is a
+leftover directory, which the next run with that name removes.
+
+### Whiteouts in layer tarballs
+
+A layer is a tar file, and tar can't contain "nothing", so OCI images mark deletions with special file names:
+
+| In the OCI layer | Meaning | What `Unpack` creates for overlayfs |
+|---|---|---|
+| `srv/.wh.remove` | delete `srv/remove` | `srv/remove` as a 0/0 character device |
+| `data/.wh..wh..opq` | `data` replaces the directory below | `trusted.overlay.opaque=y` on `data/` |
+
+The test `whiteouts across layers` imports three layers. Layer 2 adds `srv/keep`, `srv/remove`, `data/old1` and
+`data/old2`. Layer 3 whites out `srv/remove` and makes `data/` opaque with one new file. Inside the container,
+`ls /srv` shows `keep` and `ls /data` shows `new`.
+
+That's also the answer to a classic Dockerfile question. `RUN rm -rf /var/cache/apk` in a *later* step doesn't
+shrink the image: the files are still in the earlier layer, and the later layer only adds a whiteout. You have to
+delete them in the same `RUN` that created them (or use a multi-stage build).
+
+Creating whiteouts needs root: `mknod` needs CAP_MKNOD, and `trusted.*` xattrs need CAP_SYS_ADMIN. Rootless
+container tools use the `userxattr` mount option (Linux 5.11+), which tells overlayfs to read `user.overlay.*`
+instead. That's for chapter 7.
+
+### A layer is untrusted input
+
+Anyone can publish an image, so `Unpack` treats every layer as hostile. Container tools have shipped bugs for each
+of these:
+
+| Attack | Example entries | Defence in `Unpack` | Test |
+|---|---|---|---|
+| Path traversal | `../../etc/cron.d/x` | `cleanName` refuses any `..` left after cleaning | `dot-dot`, `dot-dot inside a path` |
+| Write through a symlink | `etc -> /etc`, then `etc/passwd` | `checkParents` refuses any symlink on the way to an entry | `write through a symlink` |
+| Hard link out | `pw` hard-linked to `../../etc/passwd` | link targets go through `cleanName` and `checkParents` too | `hard link outside`, `hard link via symlink` |
+| Replace a planted symlink | symlink `x -> /tmp/victim`, then file `x` | remove the old entry, then create with `O_EXCL`, which never follows symlinks | `TestUnpackLaterEntryWins` |
+
+Symlinks themselves are extracted as they are, even absolute ones like `bin/sh -> /bin/busybox`. They're only ever
+followed inside the container, after `pivot_root`, where `/` means the container's root.
+
+Two smaller points: device nodes in a layer are skipped, since hull builds `/dev` itself (chapter 2), and
+ownership is applied before the mode, because `chown` clears setuid bits.
+
+### A bug the tests caught
+
+The first version of `Unpack` applied each entry's ownership and mode after creating it, hard links included. A hard
+link has no inode of its own, though: it's a second name for the same file. So `chmod` on the link changed the
+*original*, and in the test, `bin/busybox` ended up with mode `0000` because the hard-link entry `bin/ash` had mode
+0. The fix is one `continue`: hard links get no metadata of their own. Real tarballs usually repeat the original's
+mode on the link entry, so this could have gone unnoticed for a long time.
+
+### Details worth knowing
+
+- **`/proc/self/mountinfo` shows the layer paths** (`lowerdir=/var/lib/hull/layers/...`), so a container can see
+  where its layers live on the host. Docker containers can too.
+- **Mount options are limited to one page (4096 bytes).** With long paths and many layers, `lowerdir` doesn't fit.
+  Docker's overlay2 driver works around it with short symlinks (`/var/lib/docker/overlay2/l/ABCDEF…`). hull reports
+  a clear error instead.
+- **`hull run` accepts a directory or an image.** If the argument exists on disk, it's a rootfs directory, as in
+  earlier chapters. Otherwise it's looked up as `name[:tag]` in the store.
+
+### See it yourself
+
+```bash
+make build rootfs-alpine
+
+# a rootfs tarball is a one-layer image
+tar -C rootfs -czf alpine.tar.gz .
+sudo ./bin/hull import alpine:local alpine.tar.gz
+sudo ./bin/hull images
+
+# a container from it
+sudo ./bin/hull run --name demo alpine:local /bin/sh -c 'echo hi > /note; rm /etc/motd; sleep 30' &
+
+# while it runs, from the host: its writes and its whiteout
+sudo ls -l /var/lib/hull/containers/demo/upper /var/lib/hull/containers/demo/upper/etc
+#   note          ← the new file
+#   c--------- motd  0, 0   ← the whiteout
+```
+
+### Questions you should be able to answer
+
+1. **What is a container image made of?** An ordered list of layers (tarballs of filesystem changes) and a config
+   (command, environment, working directory). A manifest ties them together by digest.
+2. **A container modifies one line of a large file from its image. What happens on disk?** overlayfs copies the
+   whole file up into the container's upper layer, then modifies the copy. The image layer is untouched.
+3. **Why doesn't `RUN rm -rf /var/cache/apk` in a later Dockerfile step make the image smaller?** The files stay in
+   the earlier layer. The later layer only adds whiteouts that hide them.
+4. **How are deleted files represented in an OCI layer, and in overlayfs?** OCI uses `.wh.<name>` marker files and
+   `.wh..wh..opq` for opaque directories. overlayfs uses 0/0 character devices and the `trusted.overlay.opaque`
+   xattr. Runtimes translate between them when unpacking.
+5. **Why are layers named by a hash of their content?** Identical layers are stored and downloaded once, and any
+   change or corruption is detectable because it changes the name.
+6. **Name three ways a malicious layer can attack the host while it's being unpacked.** `..` path traversal, writing
+   through a symlink planted by an earlier entry, and hard links to files outside the layer.
+7. **Why can a hundred containers share one layer directory safely?** overlayfs never writes to lower layers. Every
+   change goes to each container's own upper layer.
+8. **Why does `lowerdir` list the layers in reverse order?** overlayfs gives the leftmost directory priority, and the
+   top layer has to win.
+
+### Next
+
+Chapter 6: `hull pull`. Talking to a registry like Docker Hub over HTTP: token authentication, manifests and
+indexes, picking the right platform, and checking every downloaded layer against its digest.
