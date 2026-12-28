@@ -67,6 +67,12 @@ func ParseRef(ref string) (name, tag string, err error) {
 	return name, tag, nil
 }
 
+// ValidRef returns an error unless ref parses as an image reference.
+func ValidRef(ref string) error {
+	_, _, err := ParseRef(ref)
+	return err
+}
+
 func (s *Store) layersDir() string { return filepath.Join(s.Root, "layers", "sha256") }
 
 // LayerDir is where the layer with this digest is unpacked.

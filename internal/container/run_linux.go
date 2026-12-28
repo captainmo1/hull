@@ -91,6 +91,23 @@ func Run(cfg *Config) (int, error) {
 	}
 	defer os.RemoveAll(runDir)
 
+	// Containers from an image get their own writable layer. Init mounts
+	// the overlay inside its mount namespace, so if hull dies, the kernel
+	// unmounts it with the namespace and no mount is left on the host.
+	if ov := cfg.Overlay; ov != nil {
+		// A directory left by a crashed run is stale: the name is free
+		// again, or the Mkdir of runDir above would have failed.
+		if err := os.RemoveAll(ov.Dir); err != nil {
+			return 0, err
+		}
+		for _, d := range []string{ov.Upper, ov.Work, cfg.Rootfs} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				return 0, fmt.Errorf("create overlay directories: %w", err)
+			}
+		}
+		defer os.RemoveAll(ov.Dir)
+	}
+
 	cmd := exec.Command("/proc/self/exe", InitArg)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	cmd.ExtraFiles = []*os.File{r}

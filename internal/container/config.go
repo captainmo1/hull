@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 
 	"github.com/captainmo1/hull/internal/cgroups"
+	"github.com/captainmo1/hull/internal/image"
 )
 
 // Config describes one container. The parent fills it in from the command
@@ -39,6 +40,20 @@ type Config struct {
 	// EtcFiles maps files inside the container (/etc/hosts...) to files
 	// on the host that are bind-mounted over them. The parent writes them.
 	EtcFiles map[string]string `json:"etc_files,omitempty"`
+	// Image is the image the container runs, as name:tag, if it was
+	// started from one rather than from a rootfs directory.
+	Image string `json:"image,omitempty"`
+	// Overlay is set for containers started from an image: init mounts
+	// these layers with overlayfs at Rootfs. See walkthrough chapter 5.
+	Overlay *Overlay `json:"overlay,omitempty"`
+}
+
+// Overlay describes the overlayfs mount that becomes the container's root.
+type Overlay struct {
+	Lower []string `json:"lower"` // image layers, bottom first, read-only
+	Upper string   `json:"upper"` // this container's writable layer
+	Work  string   `json:"work"`  // overlayfs's scratch space, same filesystem as Upper
+	Dir   string   `json:"dir"`   // holds upper/, work/ and merged/, removed on exit
 }
 
 // Network modes for --net.
@@ -69,6 +84,8 @@ type Options struct {
 	Stats    bool
 	Net      string // none (default), host or bridge
 	IP       string // a specific address on the bridge, e.g. 10.77.0.50
+	// ImageRoot is the image store; empty means image.DefaultRoot.
+	ImageRoot string
 }
 
 // NeedsCgroup reports whether the container needs its own cgroup.
@@ -80,22 +97,7 @@ func (c *Config) NeedsCgroup() bool {
 // (<rootfs> <command> [args...]) and its flags, and returns a Config.
 func NewConfig(positional []string, opts Options) (*Config, error) {
 	if len(positional) < 2 {
-		return nil, errors.New("need a rootfs directory and a command, e.g. hull run ./rootfs /bin/sh")
-	}
-
-	// Resolve to an absolute path now, while we still see the host's
-	// filesystem and the user's working directory. Init runs inside a
-	// new mount namespace and must not depend on either.
-	rootfs, err := filepath.Abs(positional[0])
-	if err != nil {
-		return nil, fmt.Errorf("rootfs: %w", err)
-	}
-	fi, err := os.Stat(rootfs)
-	if err != nil {
-		return nil, fmt.Errorf("rootfs: %w", err)
-	}
-	if !fi.IsDir() {
-		return nil, fmt.Errorf("rootfs %s is not a directory", rootfs)
+		return nil, errors.New("need a rootfs directory or an image, and a command, e.g. hull run ./rootfs /bin/sh")
 	}
 
 	if err := validateHostname(opts.Hostname); err != nil {
@@ -107,6 +109,11 @@ func NewConfig(positional []string, opts Options) (*Config, error) {
 		name = randomName()
 	}
 	if err := validateName(name); err != nil {
+		return nil, err
+	}
+
+	rootfs, imageRef, overlay, err := resolveRoot(positional[0], name, opts.ImageRoot)
+	if err != nil {
 		return nil, err
 	}
 
@@ -139,6 +146,47 @@ func NewConfig(positional []string, opts Options) (*Config, error) {
 		Resources: res,
 		Stats:     opts.Stats,
 		Network:   netcfg,
+		Image:     imageRef,
+		Overlay:   overlay,
+	}, nil
+}
+
+// resolveRoot decides what becomes the container's "/". A directory that
+// exists is used as a rootfs, as in the earlier chapters. Anything else
+// that looks like an image reference is looked up in the image store, and
+// the container gets an overlay of the image's layers instead.
+func resolveRoot(arg, container, storeRoot string) (rootfs, ref string, ov *Overlay, err error) {
+	if fi, statErr := os.Stat(arg); statErr == nil || image.ValidRef(arg) != nil {
+		// Resolve to an absolute path now, while we still see the host's
+		// filesystem and the user's working directory. Init runs inside a
+		// new mount namespace and must not depend on either.
+		abs, err := filepath.Abs(arg)
+		if err != nil {
+			return "", "", nil, fmt.Errorf("rootfs: %w", err)
+		}
+		if statErr != nil {
+			return "", "", nil, fmt.Errorf("rootfs: %w", statErr)
+		}
+		if !fi.IsDir() {
+			return "", "", nil, fmt.Errorf("rootfs %s is not a directory", abs)
+		}
+		return abs, "", nil, nil
+	}
+
+	if storeRoot == "" {
+		storeRoot = image.DefaultRoot
+	}
+	store := &image.Store{Root: storeRoot}
+	img, err := store.Lookup(arg)
+	if err != nil {
+		return "", "", nil, fmt.Errorf("%q is not a directory, and %w", arg, err)
+	}
+	dir := store.ContainerDir(container)
+	return filepath.Join(dir, "merged"), img.Ref(), &Overlay{
+		Lower: store.LayerDirs(img),
+		Upper: filepath.Join(dir, "upper"),
+		Work:  filepath.Join(dir, "work"),
+		Dir:   dir,
 	}, nil
 }
 

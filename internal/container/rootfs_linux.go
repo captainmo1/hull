@@ -11,11 +11,13 @@ import (
 	"syscall"
 )
 
-// setupRootfs makes rootfs the container's "/", builds /dev, bind-mounts
-// the generated /etc files and mounts /proc. It must run inside a new
+// setupRootfs makes cfg.Rootfs the container's "/" (an overlay of image
+// layers, or a plain directory), builds /dev, bind-mounts the generated
+// /etc files and mounts /proc. It must run inside a new
 // mount namespace (CLONE_NEWNS); otherwise it would rearrange the host's
 // mounts.
-func setupRootfs(rootfs string, etcFiles map[string]string) error {
+func setupRootfs(cfg *Config) error {
+	rootfs := cfg.Rootfs
 	// 1. Stop mount events from propagating back to the host.
 	//
 	// A new mount namespace starts as a copy of the parent's, and on
@@ -25,6 +27,14 @@ func setupRootfs(rootfs string, etcFiles map[string]string) error {
 	// it to every mount below "/" too.
 	if err := syscall.Mount("", "/", "", syscall.MS_PRIVATE|syscall.MS_REC, ""); err != nil {
 		return fmt.Errorf("make mounts private: %w", err)
+	}
+
+	// 1b. For an image, stack its layers with overlayfs. After step 1, so
+	// the mount stays in our namespace.
+	if cfg.Overlay != nil {
+		if err := mountOverlay(cfg.Overlay, rootfs); err != nil {
+			return err
+		}
 	}
 
 	// 2. pivot_root(2) needs the new root to be a mount point. A plain
@@ -41,7 +51,7 @@ func setupRootfs(rootfs string, etcFiles map[string]string) error {
 
 	// 4. Bind-mount the generated /etc files, also before pivot_root:
 	// the parent wrote them on the host, in /run/hull/<name>.
-	if err := bindEtcFiles(rootfs, etcFiles); err != nil {
+	if err := bindEtcFiles(rootfs, cfg.EtcFiles); err != nil {
 		return err
 	}
 
@@ -165,4 +175,31 @@ func safeMountTarget(rootfs, target string) (string, error) {
 		}
 	}
 	return cur, nil
+}
+
+// maxMountData is how much option text mount(2) accepts: one page.
+const maxMountData = 4096
+
+// mountOverlay stacks the image layers (read-only, "lower") under the
+// container's own writable layer ("upper") at target.
+//
+// lowerdir lists the layers top first, the opposite of image order: the
+// leftmost layer wins when two layers have the same file. Every write,
+// and every deletion, lands in upper, so the layers are never modified
+// and any number of containers can share them.
+func mountOverlay(ov *Overlay, target string) error {
+	lower := make([]string, len(ov.Lower))
+	for i, l := range ov.Lower {
+		lower[len(ov.Lower)-1-i] = l
+	}
+	opts := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s", strings.Join(lower, ":"), ov.Upper, ov.Work)
+	if len(opts) >= maxMountData {
+		// Docker's overlay2 driver gets around this with short symlinks
+		// (/var/lib/docker/overlay2/l/ABCDEF...) to each layer.
+		return fmt.Errorf("overlay options are %d bytes, over the kernel's %d: too many layers", len(opts), maxMountData)
+	}
+	if err := syscall.Mount("overlay", target, "overlay", 0, opts); err != nil {
+		return fmt.Errorf("mount overlay: %w", err)
+	}
+	return nil
 }

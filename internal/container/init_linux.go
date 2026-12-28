@@ -64,7 +64,7 @@ func Init() error {
 		}
 	}
 
-	if err := setupRootfs(cfg.Rootfs, cfg.EtcFiles); err != nil {
+	if err := setupRootfs(&cfg); err != nil {
 		return err
 	}
 
