@@ -10,6 +10,7 @@ Read the chapter, then read the files it points to. The comments in the code are
 - [Chapter 3: resource limits with cgroups v2](#chapter-3-resource-limits-with-cgroups-v2)
 - [Chapter 4: networking from scratch](#chapter-4-networking-from-scratch)
 - [Chapter 5: images, layers and overlayfs](#chapter-5-images-layers-and-overlayfs)
+- [Chapter 6: hull pull, talking to a registry](#chapter-6-hull-pull-talking-to-a-registry)
 
 ---
 
@@ -944,3 +945,218 @@ sudo ls -l /var/lib/hull/containers/demo/upper /var/lib/hull/containers/demo/upp
 
 Chapter 6: `hull pull`. Talking to a registry like Docker Hub over HTTP: token authentication, manifests and
 indexes, picking the right platform, and checking every downloaded layer against its digest.
+
+---
+
+## Chapter 6: hull pull, talking to a registry
+
+**Files:** `internal/registry/reference.go` → `client.go` → `pull.go` → `ImportLayerVerified` and `RemoveImage` in
+`internal/image/store.go` → the image defaults in `NewConfig` (`internal/container/config.go`) → `cmdPull` and
+`cmdRmi` in `cmd/hull/main.go`
+
+### `docker pull` is HTTPS and JSON
+
+There's no special protocol behind `docker pull`. A registry is an HTTPS server with a small, standardised API (the
+OCI distribution spec), and a pull is a handful of GET requests. hull's registry client uses only Go's standard
+library: `net/http`, `encoding/json`, `crypto/sha256`.
+
+### From a name to a registry (`reference.go`)
+
+| You type | Registry API host | Repository | Tag | Stored as |
+|---|---|---|---|---|
+| `alpine` | registry-1.docker.io | library/alpine | latest | `alpine:latest` |
+| `busybox:1.37` | registry-1.docker.io | library/busybox | 1.37 | `busybox:1.37` |
+| `grafana/loki:3.0` | registry-1.docker.io | grafana/loki | 3.0 | `grafana/loki:3.0` |
+| `ghcr.io/owner/app:v2` | ghcr.io | owner/app | v2 | `ghcr.io/owner/app:v2` |
+| `alpine@sha256:4bcf…` | registry-1.docker.io | library/alpine | (pinned by digest) | `alpine:latest` |
+
+The rules match Docker's. If the first part of the name has a dot or a port, or is `localhost`, it's a registry
+host. Otherwise the image is on Docker Hub. One-word Docker Hub names live in the `library` namespace, where the
+official images are. And `docker.io` is only a name: the API lives at `registry-1.docker.io`.
+
+### The conversation
+
+```text
+hull                                          registry-1.docker.io / auth.docker.io / CDN
+ │ GET /v2/library/alpine/manifests/latest
+ │     Accept: OCI index, Docker list, OCI manifest, Docker manifest
+ │◄──────────── 401  WWW-Authenticate: Bearer realm="https://auth.docker.io/token",
+ │                   service="registry.docker.io",scope="repository:library/alpine:pull"
+ │ GET https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/alpine:pull
+ │◄──────────── 200  {"token": "eyJ..."}                    ← anonymous, pull-only, expires in minutes
+ │ GET /v2/library/alpine/manifests/latest   Authorization: Bearer eyJ...
+ │◄──────────── 200  an image index: one manifest per platform
+ │ GET /v2/library/alpine/manifests/sha256:<the linux/amd64 one>
+ │◄──────────── 200  the image manifest: a config digest and layer digests
+ │ GET /v2/library/alpine/blobs/sha256:<config>
+ │◄──────────── 307  redirect to a CDN URL  ──►  200  the config JSON
+ │ GET /v2/library/alpine/blobs/sha256:<layer>
+ │◄──────────── 307  redirect to a CDN URL  ──►  200  the layer, gzipped tar
+```
+
+The three JSON documents, cut down to what matters:
+
+```jsonc
+// index ("manifest list"): one entry per platform
+{ "mediaType": "application/vnd.oci.image.index.v1+json",
+  "manifests": [
+    { "digest": "sha256:1c4e…", "platform": { "os": "linux", "architecture": "amd64" } },
+    { "digest": "sha256:9a1f…", "platform": { "os": "linux", "architecture": "arm64", "variant": "v8" } },
+    { "digest": "sha256:77b0…", "platform": { "os": "unknown", "architecture": "unknown" } }  // an attestation
+  ] }
+
+// image manifest: what to download
+{ "mediaType": "application/vnd.oci.image.manifest.v1+json",
+  "config": { "digest": "sha256:aded…", "size": 581 },
+  "layers": [ { "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": "sha256:f18232…", "size": 3642247 } ] }
+
+// config: how to run it
+{ "architecture": "amd64", "os": "linux",
+  "config": { "Env": ["PATH=/usr/local/sbin:..."], "Cmd": ["/bin/sh"], "WorkingDir": "/" },
+  "rootfs": { "type": "layers", "diff_ids": ["sha256:08000c…"] } }
+```
+
+The index is why multi-architecture images "just work": an ARM Mac and an x86 server pull the same tag and get
+different manifests. Entries with platform `unknown/unknown` are build attestations (provenance, SBOMs), not
+runnable images, so hull skips them.
+
+### Anonymous tokens
+
+The token isn't a password. It's a short-lived statement from the registry's auth server that says "anonymous, may
+pull `library/alpine`". The client learns where to get one from the `WWW-Authenticate` header of the first 401, so
+the same code works for Docker Hub, GHCR and ECR Public. `parseChallenge` has to handle quoted values with commas
+in them (`scope="repository:x:pull,push"`), so it can't just split on commas. `fetchToken` only accepts an `https`
+token realm: a registry shouldn't be able to send you somewhere in plain text.
+
+Layer requests are redirected to a CDN. Go's HTTP client follows the redirect and drops the `Authorization` header
+when the host changes, so the registry token never reaches the CDN.
+
+### A chain of digests
+
+The most important part of a pull is what gets verified:
+
+```text
+tag "latest" ──(trusted on first use)──► manifest digest ──► config digest ──► diff IDs
+                                                         └─► layer digests
+```
+
+| Link | Check | Where |
+|---|---|---|
+| tag → manifest | nothing to check: a tag is a movable pointer | — |
+| `@sha256:` → manifest | the manifest bytes must hash to the digest you asked for | `fetchManifest` |
+| index → manifest | the chosen manifest must hash to the digest in the index | `fetchManifest` |
+| manifest → config | the config bytes must hash to `config.digest` | `fetchBlob` |
+| manifest → layer | the compressed layer must hash to its digest | `ImportLayerVerified` |
+| config → layer content | the *uncompressed* tar must hash to the config's `diff_ids` entry | `ImportLayerVerified` |
+
+So once hull has the right manifest, every byte after that is verified. The one thing taken on trust is which
+manifest the tag points to *right now*. That's why production deployments pin images by digest
+(`alpine@sha256:...`): a tag can be moved to different content, a digest can't.
+
+**Layer digest versus diff ID.** The digest is the hash of the blob as stored in the registry, usually gzipped. The
+diff ID is the hash of the uncompressed tar. They differ because the same content can be compressed in different
+ways. Checking both means neither the download nor the decompressor could have changed the content unnoticed.
+
+**What a digest doesn't prove.** Digests prove integrity, not who made the image. A malicious image has a perfectly
+valid digest. Proving the publisher needs signatures (Sigstore's cosign, Notary), which is a separate layer on top.
+
+### One pass over the network stream
+
+```text
+network ──► sha256 (layer digest) ──► gunzip ──► sha256 (diff ID) ──► tar unpacker ──► layers/sha256/tmp-…/
+```
+
+Each layer goes from the HTTP response through both hashes and the unpacker in a single pass. It's never written to
+disk compressed, and it's checked before the temporary directory is renamed to its digest. If either hash doesn't
+match, the directory is deleted and the pull fails. Docker keeps the compressed blobs as well, because it needs them
+to push images; hull doesn't push, so it doesn't.
+
+### What `hull run` does with the config
+
+| Image config | `hull run alpine` | `hull run alpine echo hi` |
+|---|---|---|
+| `Cmd: ["/bin/sh"]` | runs `/bin/sh` | runs `echo hi` (arguments replace `Cmd`) |
+| `Entrypoint: ["/app"]`, `Cmd: ["--help"]` | runs `/app --help` | runs `/app echo hi` (`Entrypoint` stays) |
+| `Env` | applied over hull's defaults | same; `-e KEY=VALUE` overrides one key |
+| `WorkingDir` | the starting directory, created if missing | same; `-w` overrides it |
+| `User` | warning: hull runs as root until chapter 7 | same |
+
+That's exactly `docker run`'s behaviour, and the ENTRYPOINT/CMD difference is a favourite interview question.
+
+### `hull rmi` and garbage collection
+
+Removing an image record is easy. Removing its layers is the interesting part, because other images may share them
+and running containers may be using them. `RemoveImage` is a small **mark and sweep** collector:
+
+1. **Mark:** every layer referenced by a remaining image, plus every layer listed in a running container's
+   `containers/<name>/lowerdirs` file (written by `hull run`).
+2. **Sweep:** delete the removed image's layers that weren't marked.
+
+Deleting a layer directory under a mounted overlay is undefined behaviour, so the running-container check matters.
+`TestRemoveImage` checks shared layers and layers held by a container.
+
+### Limits
+
+- **zstd-compressed layers** aren't supported: Go's standard library has no zstd decompressor. hull says so clearly.
+- **No credentials:** anonymous pulls only, so no private repositories.
+- **Docker Hub rate limits:** anonymous pulls are limited per IP address. A 429 response gets an explanation. CI runs
+  the real pulls on one job only, and the second registry, Amazon ECR Public, mirrors Docker's official images
+  without the same limits.
+- **Failed pulls can leave layers behind:** layers that verified before a later one failed stay in the store with
+  no image using them. A `hull prune` command could sweep those.
+
+### How it's tested
+
+- **A fake registry** (`registry_test.go`): an `httptest` TLS server that demands a token, serves an index with
+  several platforms and an attestation entry, and counts requests. Because `httptest.NewTLSServer` provides a client
+  that trusts its certificate, hull's production code needs no "insecure" switch.
+- **Tampering:** the fake serves a different layer under a layer's digest, wrong diff IDs in the config, other
+  content in answer to a digest request, zstd layers, a missing platform and an unknown tag. Each must fail with a
+  clear error, and no image may be saved.
+- **Reuse:** a second pull fetches the config again but no layers, and the token is fetched once per pull.
+- **Real pulls in CI** (`integration_pull_test.go`): `alpine` from Docker Hub, run with its default command,
+  environment and an `-e`/`-w` override, pulled again to check layer reuse, `busybox` from ECR Public, and `rmi`.
+
+### See it yourself
+
+```bash
+make build
+sudo ./bin/hull pull alpine
+sudo ./bin/hull run alpine cat /etc/os-release
+sudo ./bin/hull run -e NAME=you -w /tmp alpine /bin/sh -c 'echo hello $NAME from $(pwd)'
+sudo ./bin/hull pull public.ecr.aws/docker/library/busybox
+sudo ./bin/hull images
+sudo ./bin/hull rmi alpine
+
+# the same conversation by hand
+TOKEN=$(curl -s "https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/alpine:pull" | jq -r .token)
+curl -s -H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.oci.image.index.v1+json" \
+  https://registry-1.docker.io/v2/library/alpine/manifests/latest | jq '.manifests[] | {digest, platform}'
+```
+
+### Questions you should be able to answer
+
+1. **What happens on the network during `docker pull alpine`?** A 401 with a Bearer challenge, an anonymous token
+   from the auth server, the tag's manifest (often an index), the platform's manifest, the config blob, and each
+   layer blob, usually redirected to a CDN.
+2. **What's the difference between a tag and a digest, and why pin by digest?** A tag is a movable pointer, and a
+   digest is the hash of a specific manifest. Pinning by digest guarantees you run exactly what you tested.
+3. **What's an image index (manifest list)?** A list of manifests, one per platform. It's how one tag serves amd64
+   and arm64 machines.
+4. **Layer digest versus diff ID?** The digest is the hash of the stored, usually compressed, blob. The diff ID is
+   the hash of the uncompressed tar, listed in the image config.
+5. **How does an anonymous client get a registry token?** From the `realm` in the 401's `WWW-Authenticate` header,
+   passing `service` and `scope`. The token grants pull access to that repository for a few minutes.
+6. **`ENTRYPOINT ["/app"]`, `CMD ["--help"]`, and `docker run img --version`: what runs?** `/app --version`.
+   Arguments replace `CMD` and are appended to `ENTRYPOINT`.
+7. **Does digest verification prove an image is safe?** No. It proves the bytes weren't changed after the digest was
+   published. Trusting the publisher needs signatures, such as cosign.
+8. **How do you garbage-collect layers safely?** Mark everything still referenced by images *and* by running
+   containers, then sweep only what was unmarked. That's the same idea `docker image prune` and containerd's GC use.
+9. **CI jobs fail with 429 from Docker Hub. Why, and what do you do?** Anonymous pulls are rate limited per IP, and
+   CI runners share IPs. Log in, use a pull-through cache or mirror, or pull from a registry like GHCR or ECR Public.
+
+### Next
+
+Chapter 7: hardening and rootless mode. Dropping capabilities, `no_new_privs`, a seccomp filter, the eBPF device
+filter promised in chapter 3, and user namespaces so hull can run without root.
