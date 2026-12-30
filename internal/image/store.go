@@ -58,11 +58,13 @@ type Config struct {
 // Ref returns "name:tag".
 func (i Image) Ref() string { return i.Name + ":" + i.Tag }
 
-// Image names follow Docker's rules, simplified: lowercase components
-// separated by "/", tags of up to 128 word characters, dots and dashes.
-// Being strict here also keeps names safe to use as paths.
+// Image names follow Docker's rules, simplified: an optional registry
+// host (with an optional port), then lowercase components separated by
+// "/"; tags of up to 128 word characters, dots and dashes. Every part
+// must start with a letter or digit, so no part can be "." or "..":
+// names are also used as paths in the store.
 var (
-	nameRe = regexp.MustCompile(`^[a-z0-9]+(?:[._-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*$`)
+	nameRe = regexp.MustCompile(`^(?:[a-z0-9][a-z0-9.-]*(?::[0-9]+)?/)?[a-z0-9]+(?:[._-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*$`)
 	tagRe  = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$`)
 )
 

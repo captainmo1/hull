@@ -12,9 +12,11 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/captainmo1/hull/internal/cgroups"
 	"github.com/captainmo1/hull/internal/image"
+	"github.com/captainmo1/hull/internal/registry"
 )
 
 // Config describes one container. The parent fills it in from the command
@@ -26,6 +28,12 @@ type Config struct {
 	Rootfs string `json:"rootfs"`
 	// Args is the command to run, like argv: Args[0] is the program.
 	Args []string `json:"args"`
+	// Env is the whole environment the command starts with.
+	Env []string `json:"env"`
+	// Cwd is the working directory inside the container.
+	Cwd string `json:"cwd"`
+	// Warnings are printed by `hull run` before the container starts.
+	Warnings []string `json:"-"`
 	// Hostname is set inside the container's UTS namespace.
 	Hostname string `json:"hostname"`
 	// Name identifies the container on the host. Its cgroup is
@@ -86,6 +94,32 @@ type Options struct {
 	IP       string // a specific address on the bridge, e.g. 10.77.0.50
 	// ImageRoot is the image store; empty means image.DefaultRoot.
 	ImageRoot string
+	Env       []string // -e KEY=VALUE, applied over the image's Env
+	Workdir   string   // -w, overrides the image's WorkingDir
+}
+
+// mergeEnv layers KEY=VALUE lists: later lists override earlier ones,
+// key by key, and the order of first appearance is kept.
+func mergeEnv(layers ...[]string) ([]string, error) {
+	var keys []string
+	values := map[string]string{}
+	for _, layer := range layers {
+		for _, kv := range layer {
+			k, v, ok := strings.Cut(kv, "=")
+			if !ok || k == "" {
+				return nil, fmt.Errorf("environment entry %q: want KEY=VALUE", kv)
+			}
+			if _, seen := values[k]; !seen {
+				keys = append(keys, k)
+			}
+			values[k] = v
+		}
+	}
+	env := make([]string, len(keys))
+	for i, k := range keys {
+		env[i] = k + "=" + values[k]
+	}
+	return env, nil
 }
 
 // NeedsCgroup reports whether the container needs its own cgroup.
@@ -96,8 +130,8 @@ func (c *Config) NeedsCgroup() bool {
 // NewConfig validates the positional arguments of `hull run`
 // (<rootfs> <command> [args...]) and its flags, and returns a Config.
 func NewConfig(positional []string, opts Options) (*Config, error) {
-	if len(positional) < 2 {
-		return nil, errors.New("need a rootfs directory or an image, and a command, e.g. hull run ./rootfs /bin/sh")
+	if len(positional) < 1 {
+		return nil, errors.New("need a rootfs directory or an image, e.g. hull run alpine /bin/sh")
 	}
 
 	if err := validateHostname(opts.Hostname); err != nil {
@@ -112,9 +146,46 @@ func NewConfig(positional []string, opts Options) (*Config, error) {
 		return nil, err
 	}
 
-	rootfs, imageRef, overlay, err := resolveRoot(positional[0], name, opts.ImageRoot)
+	rootfs, img, overlay, err := resolveRoot(positional[0], name, opts.ImageRoot)
 	if err != nil {
 		return nil, err
+	}
+
+	// The command, environment and working directory: the image's
+	// defaults, overridden by the command line, the way `docker run` does.
+	var imgCfg image.Config
+	var imageRef string
+	if img != nil {
+		imageRef = img.Ref()
+		if img.Config != nil {
+			imgCfg = *img.Config
+		}
+	}
+	args := positional[1:]
+	if len(args) == 0 {
+		args = imgCfg.Cmd // arguments replace the image's Cmd...
+	}
+	args = append(append([]string{}, imgCfg.Entrypoint...), args...) // ...but not its Entrypoint
+	if len(args) == 0 {
+		return nil, errors.New("no command: give one, or use an image that has a default command")
+	}
+	env, err := mergeEnv(containerEnv(), imgCfg.Env, opts.Env)
+	if err != nil {
+		return nil, err
+	}
+	cwd := imgCfg.WorkingDir
+	if opts.Workdir != "" {
+		cwd = opts.Workdir
+	}
+	if cwd == "" {
+		cwd = "/"
+	}
+	if !filepath.IsAbs(cwd) {
+		return nil, fmt.Errorf("working directory %q must be an absolute path", cwd)
+	}
+	var warnings []string
+	if u := imgCfg.User; u != "" && u != "root" && u != "0" && u != "0:0" {
+		warnings = append(warnings, fmt.Sprintf("the image asks to run as user %q, but hull runs everything as root for now (chapter 7)", u))
 	}
 
 	var res cgroups.Resources
@@ -140,7 +211,10 @@ func NewConfig(positional []string, opts Options) (*Config, error) {
 
 	return &Config{
 		Rootfs:    rootfs,
-		Args:      positional[1:],
+		Args:      args,
+		Env:       env,
+		Cwd:       cwd,
+		Warnings:  warnings,
 		Hostname:  opts.Hostname,
 		Name:      name,
 		Resources: res,
@@ -155,34 +229,40 @@ func NewConfig(positional []string, opts Options) (*Config, error) {
 // exists is used as a rootfs, as in the earlier chapters. Anything else
 // that looks like an image reference is looked up in the image store, and
 // the container gets an overlay of the image's layers instead.
-func resolveRoot(arg, container, storeRoot string) (rootfs, ref string, ov *Overlay, err error) {
+func resolveRoot(arg, container, storeRoot string) (rootfs string, img *image.Image, ov *Overlay, err error) {
 	if fi, statErr := os.Stat(arg); statErr == nil || image.ValidRef(arg) != nil {
 		// Resolve to an absolute path now, while we still see the host's
 		// filesystem and the user's working directory. Init runs inside a
 		// new mount namespace and must not depend on either.
 		abs, err := filepath.Abs(arg)
 		if err != nil {
-			return "", "", nil, fmt.Errorf("rootfs: %w", err)
+			return "", nil, nil, fmt.Errorf("rootfs: %w", err)
 		}
 		if statErr != nil {
-			return "", "", nil, fmt.Errorf("rootfs: %w", statErr)
+			return "", nil, nil, fmt.Errorf("rootfs: %w", statErr)
 		}
 		if !fi.IsDir() {
-			return "", "", nil, fmt.Errorf("rootfs %s is not a directory", abs)
+			return "", nil, nil, fmt.Errorf("rootfs %s is not a directory", abs)
 		}
-		return abs, "", nil, nil
+		return abs, nil, nil, nil
 	}
 
 	if storeRoot == "" {
 		storeRoot = image.DefaultRoot
 	}
 	store := &image.Store{Root: storeRoot}
-	img, err := store.Lookup(arg)
+	img, err = store.Lookup(arg)
 	if err != nil {
-		return "", "", nil, fmt.Errorf("%q is not a directory, and %w", arg, err)
+		// "docker.io/library/alpine:3.25" is stored as "alpine:3.25".
+		if r, perr := registry.ParseReference(arg); perr == nil {
+			img, err = store.Lookup(r.Local + ":" + r.Tag)
+		}
+	}
+	if err != nil {
+		return "", nil, nil, fmt.Errorf("%q is not a directory, and %w (try `hull pull %s`)", arg, err, arg)
 	}
 	dir := store.ContainerDir(container)
-	return filepath.Join(dir, "merged"), img.Ref(), &Overlay{
+	return filepath.Join(dir, "merged"), img, &Overlay{
 		Lower: store.LayerDirs(img),
 		Upper: filepath.Join(dir, "upper"),
 		Work:  filepath.Join(dir, "work"),

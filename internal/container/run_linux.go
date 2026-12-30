@@ -10,9 +10,11 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"github.com/captainmo1/hull/internal/cgroups"
+	"github.com/captainmo1/hull/internal/image"
 	"github.com/captainmo1/hull/internal/network"
 )
 
@@ -106,12 +108,21 @@ func Run(cfg *Config) (int, error) {
 			}
 		}
 		defer os.RemoveAll(ov.Dir)
+		// Record which layers we use, so `hull rmi` won't delete them
+		// while we run.
+		lower := strings.Join(ov.Lower, "\n") + "\n"
+		if err := os.WriteFile(filepath.Join(ov.Dir, image.LowerDirsFile), []byte(lower), 0o644); err != nil {
+			return 0, err
+		}
 	}
 
 	cmd := exec.Command("/proc/self/exe", InitArg)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	cmd.ExtraFiles = []*os.File{r}
-	cmd.Env = containerEnv()
+	cmd.Env = cfg.Env
+	if cmd.Env == nil {
+		cmd.Env = containerEnv()
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Cloneflags: namespaces | netNamespace(cfg),
 		// If hull dies, the kernel sends SIGKILL to the container, so we

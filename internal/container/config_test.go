@@ -21,8 +21,8 @@ func TestNewConfig(t *testing.T) {
 		wantErr    string // substring; empty means success
 	}{
 		{"ok", []string{dir, "/bin/sh", "-c", "echo hi"}, "box", ""},
-		{"missing command", []string{dir}, "box", "need a rootfs"},
-		{"nothing at all", nil, "box", "need a rootfs"},
+		{"missing command", []string{dir}, "box", "no command"},
+		{"nothing at all", nil, "box", "need a rootfs directory or an image"},
 		{"rootfs does not exist", []string{filepath.Join(dir, "nope"), "/bin/sh"}, "box", "no such file"},
 		{"rootfs is a file", []string{file, "/bin/sh"}, "box", "not a directory"},
 		{"bad hostname", []string{dir, "/bin/sh"}, "under_score", "letters, digits and hyphens"},
@@ -140,5 +140,20 @@ func TestNewConfigNetwork(t *testing.T) {
 		if _, err := NewConfig([]string{dir, "/bin/sh"}, opts); err == nil {
 			t.Errorf("NewConfig(%+v) succeeded, want an error", opts)
 		}
+	}
+}
+
+func TestMergeEnv(t *testing.T) {
+	got, err := mergeEnv(
+		[]string{"PATH=/bin", "HOME=/root"},
+		[]string{"PATH=/app:/bin", "APP=1"},
+		[]string{"APP=2", "EMPTY="},
+	)
+	want := "PATH=/app:/bin HOME=/root APP=2 EMPTY="
+	if err != nil || strings.Join(got, " ") != want {
+		t.Errorf("mergeEnv = %v, %v; want %s", got, err, want)
+	}
+	if _, err := mergeEnv([]string{"NOEQUALS"}); err == nil {
+		t.Error("an entry without = was accepted")
 	}
 }

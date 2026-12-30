@@ -68,8 +68,18 @@ func Init() error {
 		return err
 	}
 
+	// The working directory, from -w or the image's WorkingDir. Docker
+	// creates it if the image doesn't have it, and so do we.
+	if err := os.MkdirAll(cfg.Cwd, 0o755); err != nil {
+		return fmt.Errorf("working directory %s: %w", cfg.Cwd, err)
+	}
+	if err := os.Chdir(cfg.Cwd); err != nil {
+		return fmt.Errorf("working directory %s: %w", cfg.Cwd, err)
+	}
+
 	// Look the program up *after* pivot_root, so PATH is searched in the
-	// container's filesystem, not the host's.
+	// container's filesystem, not the host's. PATH comes from our
+	// environment, which the parent built from the image's Env.
 	path, err := exec.LookPath(cfg.Args[0])
 	if err != nil {
 		return fmt.Errorf("find %q in the container: %w", cfg.Args[0], err)

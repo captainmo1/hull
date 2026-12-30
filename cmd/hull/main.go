@@ -6,25 +6,32 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
 	"github.com/captainmo1/hull/internal/container"
 	"github.com/captainmo1/hull/internal/image"
+	"github.com/captainmo1/hull/internal/registry"
 )
 
 const usage = `hull: a tiny container runtime, built to understand how containers work
 
 Usage:
-  hull run [flags] <rootfs-dir | image> <command> [args...]
-  hull import <name[:tag]> <layer.tar[.gz]>...   make an image from layer tarballs, bottom layer first
+  hull run [flags] <rootfs-dir | image> [command] [args...]
+  hull pull <image>                               download an image, e.g. alpine or ghcr.io/owner/app:v1
   hull images                                     list images
+  hull rmi <image>                                remove an image and the layers nothing else uses
+  hull import <name[:tag]> <layer.tar[.gz]>...    make an image from layer tarballs, bottom layer first
 
 Flags for run:
   --hostname string   hostname inside the container (default "hull")
@@ -37,6 +44,11 @@ Flags for run:
                       bridge: eth0 on the hull0 bridge, NAT to the outside
                       host: share the host's network
   --ip address        a specific address with --net bridge, e.g. 10.77.0.50
+  -e KEY=VALUE        set an environment variable (repeatable)
+  -w dir              working directory inside the container
+
+With an image, the command defaults to the image's, and its environment
+and working directory apply unless -e or -w override them.
 
 --memory, --cpus, --pids and --stats need cgroup v2.
 
@@ -75,6 +87,10 @@ func run(args []string) int {
 	switch args[0] {
 	case "run":
 		return cmdRun(args[1:])
+	case "pull":
+		return cmdPull(args[1:])
+	case "rmi":
+		return cmdRmi(args[1:])
 	case "import":
 		return cmdImport(args[1:])
 	case "images":
@@ -101,6 +117,8 @@ func cmdRun(args []string) int {
 	fs.StringVar(&opts.Net, "net", "none", "network mode: none, bridge or host")
 	fs.StringVar(&opts.IP, "ip", "", "address on the bridge")
 	opts.ImageRoot = imageRoot()
+	fs.Var((*stringList)(&opts.Env), "e", "environment variable KEY=VALUE")
+	fs.StringVar(&opts.Workdir, "w", "", "working directory")
 
 	// flag stops parsing at the first non-flag argument, so in
 	// `hull run --hostname box ./rootfs ls -l` the "-l" goes to ls, not hull.
@@ -112,6 +130,9 @@ func cmdRun(args []string) int {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "hull run: %v\n", err)
 		return 2
+	}
+	for _, w := range cfg.Warnings {
+		fmt.Fprintf(os.Stderr, "hull: warning: %s\n", w)
 	}
 
 	code, err := container.Run(cfg)
@@ -191,5 +212,60 @@ func cmdImages(args []string) int {
 		fmt.Fprintf(w, "%s\t%d\t%s\t%s\n", img.Ref(), len(img.Layers), top, img.Created.Format("2006-01-02 15:04"))
 	}
 	w.Flush()
+	return 0
+}
+
+// stringList is a flag that can be given more than once.
+type stringList []string
+
+func (l *stringList) String() string     { return strings.Join(*l, ",") }
+func (l *stringList) Set(v string) error { *l = append(*l, v); return nil }
+
+// cmdPull downloads an image from a registry into the store.
+func cmdPull(args []string) int {
+	if len(args) != 1 {
+		fmt.Fprint(os.Stderr, "usage: hull pull <image>\n")
+		return 2
+	}
+	// Ctrl-C cancels the downloads cleanly: a half-unpacked layer is
+	// removed, and nothing is saved.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	p := &registry.Puller{
+		Client: &registry.Client{HTTP: &http.Client{Timeout: 30 * time.Minute}},
+		Store:  &image.Store{Root: imageRoot()},
+		Out:    os.Stdout,
+	}
+	if _, err := p.Pull(ctx, args[0]); err != nil {
+		fmt.Fprintf(os.Stderr, "hull pull: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+// cmdRmi removes an image and garbage-collects its layers.
+func cmdRmi(args []string) int {
+	if len(args) != 1 {
+		fmt.Fprint(os.Stderr, "usage: hull rmi <image>\n")
+		return 2
+	}
+	store := &image.Store{Root: imageRoot()}
+	ref := args[0]
+	if image.ValidRef(ref) == nil {
+		if _, err := store.Lookup(ref); err != nil {
+			if r, perr := registry.ParseReference(ref); perr == nil {
+				ref = r.Local + ":" + r.Tag
+			}
+		}
+	}
+	removed, err := store.RemoveImage(ref)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "hull rmi: %v\n", err)
+		return 1
+	}
+	fmt.Printf("removed %s\n", ref)
+	for _, d := range removed {
+		fmt.Printf("  deleted layer %s\n", d)
+	}
 	return 0
 }

@@ -191,6 +191,8 @@ func TestParseRef(t *testing.T) {
 		"alpine:3.25":       {"alpine", "3.25"},
 		"library/busybox:x": {"library/busybox", "x"},
 		"my-app_2.0:v1-rc":  {"my-app_2.0", "v1-rc"},
+		"ghcr.io/o/app:v2":  {"ghcr.io/o/app", "v2"},
+		"127.0.0.1:5000/x":  {"127.0.0.1:5000/x", "latest"},
 	}
 	for in, want := range ok {
 		name, tag, err := ParseRef(in)
@@ -198,7 +200,7 @@ func TestParseRef(t *testing.T) {
 			t.Errorf("ParseRef(%q) = %q, %q, %v", in, name, tag, err)
 		}
 	}
-	for _, in := range []string{"", "Alpine", "../etc", "a//b", "alpine:", "alpine:-x", "a:b:c", "/abs"} {
+	for _, in := range []string{"", "Alpine", "../etc", "a//b", "alpine:", "alpine:-x", "a:b:c", "/abs", "../x/y", ".hidden/x", "host:port/x"} {
 		if _, _, err := ParseRef(in); err == nil {
 			t.Errorf("ParseRef(%q) succeeded", in)
 		}
