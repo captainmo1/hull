@@ -4,6 +4,8 @@ import (
 	"archive/tar"
 	"bufio"
 	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -32,21 +34,37 @@ import (
 // Symlinks themselves are fine, even absolute ones: they're created as
 // they are and only followed later, inside the container, after
 // pivot_root, where "/" means the container's root.
-func Unpack(r io.Reader, dir string) error {
+//
+// It returns the layer's diff ID: the SHA-256 of the uncompressed tar.
+// An image config lists the diff IDs of its layers, so a puller can check
+// the unpacked content too, not just the compressed download.
+func Unpack(r io.Reader, dir string) (diffID string, err error) {
 	br := bufio.NewReader(r)
-	var tr *tar.Reader
+	var raw io.Reader = br
 	// gzip streams start with the bytes 1f 8b. Registries serve layers
 	// compressed; `docker save` and plain `tar cf` produce them raw.
 	if magic, _ := br.Peek(2); len(magic) == 2 && magic[0] == 0x1f && magic[1] == 0x8b {
 		gz, err := gzip.NewReader(br)
 		if err != nil {
-			return fmt.Errorf("gzip: %w", err)
+			return "", fmt.Errorf("gzip: %w", err)
 		}
 		defer gz.Close()
-		tr = tar.NewReader(gz)
-	} else {
-		tr = tar.NewReader(br)
+		raw = gz
 	}
+	h := sha256.New()
+	tee := io.TeeReader(raw, h)
+	if err := unpackTar(tar.NewReader(tee), dir); err != nil {
+		return "", err
+	}
+	// The tar reader stops at the end-of-archive marker; hash the zero
+	// padding after it too, since the diff ID covers the whole stream.
+	if _, err := io.Copy(io.Discard, tee); err != nil {
+		return "", err
+	}
+	return "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func unpackTar(tr *tar.Reader, dir string) error {
 
 	type dirTime struct {
 		path  string

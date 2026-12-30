@@ -39,6 +39,20 @@ type Image struct {
 	Layers  []string  `json:"layers"` // digests, bottom layer first
 	Created time.Time `json:"created"`
 	Source  string    `json:"source,omitempty"` // where it came from, for humans
+	// Digest is the manifest digest of a pulled image: the one name that
+	// pins exactly this content, unlike a tag, which can move.
+	Digest string `json:"digest,omitempty"`
+	// Config holds the defaults from the image's config, if it has one.
+	Config *Config `json:"config,omitempty"`
+}
+
+// Config is the part of an OCI image config that `hull run` uses.
+type Config struct {
+	Env        []string `json:"env,omitempty"`
+	Entrypoint []string `json:"entrypoint,omitempty"`
+	Cmd        []string `json:"cmd,omitempty"`
+	WorkingDir string   `json:"working_dir,omitempty"`
+	User       string   `json:"user,omitempty"`
 }
 
 // Ref returns "name:tag".
@@ -89,11 +103,24 @@ func (s *Store) imageFile(name, tag string) string {
 	return filepath.Join(s.Root, "images", filepath.FromSlash(name), tag+".json")
 }
 
+// HasLayer reports whether the layer with this digest is stored.
+func (s *Store) HasLayer(digest string) bool {
+	_, err := os.Stat(s.LayerDir(digest))
+	return err == nil
+}
+
 // ImportLayer unpacks a layer and returns its digest: the SHA-256 of the
 // bytes exactly as read, which is how registries name layers too. A
 // layer that's already stored is not unpacked twice, and two images that
 // share a layer share its directory.
 func (s *Store) ImportLayer(r io.Reader) (string, error) {
+	return s.ImportLayerVerified(r, "", "")
+}
+
+// ImportLayerVerified is ImportLayer with checks: if wantDigest or
+// wantDiffID is set, the blob's digest or the uncompressed tar's diff ID
+// must match, or the layer is thrown away before it gets a name.
+func (s *Store) ImportLayerVerified(r io.Reader, wantDigest, wantDiffID string) (string, error) {
 	if err := os.MkdirAll(s.layersDir(), 0o700); err != nil {
 		return "", err
 	}
@@ -105,7 +132,8 @@ func (s *Store) ImportLayer(r io.Reader) (string, error) {
 	}
 	h := sha256.New()
 	tee := io.TeeReader(r, h)
-	if err := Unpack(tee, tmp); err != nil {
+	diffID, err := Unpack(tee, tmp)
+	if err != nil {
 		os.RemoveAll(tmp)
 		return "", err
 	}
@@ -116,6 +144,15 @@ func (s *Store) ImportLayer(r io.Reader) (string, error) {
 		return "", err
 	}
 	digest := "sha256:" + hex.EncodeToString(h.Sum(nil))
+	if wantDigest != "" && digest != wantDigest {
+		os.RemoveAll(tmp)
+		return "", fmt.Errorf("layer digest mismatch: expected %s, got %s", wantDigest, digest)
+	}
+	if wantDiffID != "" && diffID != wantDiffID {
+		os.RemoveAll(tmp)
+		return "", fmt.Errorf("layer %s: uncompressed content doesn't match the image config: expected diff ID %s, got %s",
+			digest, wantDiffID, diffID)
+	}
 	final := s.LayerDir(digest)
 	if _, err := os.Stat(final); err == nil {
 		os.RemoveAll(tmp)
@@ -199,6 +236,62 @@ func (s *Store) List() ([]Image, error) {
 	})
 	sort.Slice(imgs, func(i, j int) bool { return imgs[i].Ref() < imgs[j].Ref() })
 	return imgs, err
+}
+
+// LowerDirsFile is written into each running container's directory and
+// lists the layer directories it uses, so RemoveImage never deletes a
+// layer out from under a running container.
+const LowerDirsFile = "lowerdirs"
+
+// RemoveImage deletes an image record, then every layer that no other
+// image and no running container uses. It returns the removed layers.
+//
+// This is a tiny mark-and-sweep garbage collector: mark every layer
+// something still refers to, sweep the rest. `docker image prune` and
+// containerd's garbage collector work on the same idea.
+func (s *Store) RemoveImage(ref string) ([]string, error) {
+	img, err := s.Lookup(ref)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Remove(s.imageFile(img.Name, img.Tag)); err != nil {
+		return nil, err
+	}
+
+	// Mark.
+	used := map[string]bool{}
+	imgs, err := s.List()
+	if err != nil {
+		return nil, err
+	}
+	for _, other := range imgs {
+		for _, d := range other.Layers {
+			used[s.LayerDir(d)] = true
+		}
+	}
+	containers, _ := filepath.Glob(filepath.Join(s.Root, "containers", "*", LowerDirsFile))
+	for _, f := range containers {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			continue
+		}
+		for _, dir := range strings.Fields(string(b)) {
+			used[dir] = true
+		}
+	}
+
+	// Sweep: only the layers of the image we removed can have become unused.
+	var removed []string
+	for _, d := range img.Layers {
+		if dir := s.LayerDir(d); !used[dir] {
+			if err := os.RemoveAll(dir); err != nil {
+				return removed, err
+			}
+			used[dir] = true // an image can list the same layer twice
+			removed = append(removed, d)
+		}
+	}
+	return removed, nil
 }
 
 // LayerDirs returns the image's layer directories, bottom layer first.

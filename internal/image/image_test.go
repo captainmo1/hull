@@ -72,7 +72,7 @@ func TestUnpack(t *testing.T) {
 			file("/etc/motd", "hello\n"), // leading slash: still inside the layer
 		)
 		dst := t.TempDir()
-		if err := Unpack(bytes.NewReader(layer), dst); err != nil {
+		if _, err := Unpack(bytes.NewReader(layer), dst); err != nil {
 			t.Fatalf("gzip=%v: %v", gz, err)
 		}
 		if b, _ := os.ReadFile(filepath.Join(dst, "etc/motd")); string(b) != "hello\n" {
@@ -107,7 +107,7 @@ func TestUnpackRefusesEscapes(t *testing.T) {
 			if err := os.Mkdir(dst, 0o755); err != nil {
 				t.Fatal(err)
 			}
-			err := Unpack(bytes.NewReader(makeTar(t, false, entries...)), dst)
+			_, err := Unpack(bytes.NewReader(makeTar(t, false, entries...)), dst)
 			if err == nil {
 				t.Fatal("Unpack succeeded, want it to refuse")
 			}
@@ -131,7 +131,7 @@ func TestUnpackLaterEntryWins(t *testing.T) {
 	// A symlink to a file outside, then a regular file with the same name:
 	// the file must replace the link, not write through it.
 	layer := makeTar(t, false, symlink("x", victim), file("x", "new"), file("y", "old"), file("y", "newer"))
-	if err := Unpack(bytes.NewReader(layer), dst); err != nil {
+	if _, err := Unpack(bytes.NewReader(layer), dst); err != nil {
 		t.Fatal(err)
 	}
 	if b, _ := os.ReadFile(victim); string(b) != "original" {
@@ -151,7 +151,7 @@ func TestUnpackWhiteouts(t *testing.T) {
 	}
 	dst := t.TempDir()
 	layer := makeTar(t, false, file(".wh.removed", ""), dir("cache/"), file("cache/.wh..wh..opq", ""), file("cache/fresh", "1"))
-	if err := Unpack(bytes.NewReader(layer), dst); err != nil {
+	if _, err := Unpack(bytes.NewReader(layer), dst); err != nil {
 		t.Fatal(err)
 	}
 	var st syscall.Stat_t
@@ -263,5 +263,95 @@ func TestImportLayerFailureLeavesNothing(t *testing.T) {
 	entries, _ := os.ReadDir(filepath.Join(s.Root, "layers", "sha256"))
 	if len(entries) != 0 {
 		t.Errorf("left behind: %v", entries)
+	}
+}
+
+func TestUnpackDiffID(t *testing.T) {
+	plain := makeTar(t, false, file("a", "1"))
+	sum := sha256.Sum256(plain)
+	want := "sha256:" + hex.EncodeToString(sum[:])
+
+	// The diff ID is the hash of the uncompressed tar, so a plain layer and
+	// the same layer gzipped have the same diff ID (but different digests).
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	zw.Write(plain)
+	zw.Close()
+	for name, blob := range map[string][]byte{"plain": plain, "gzip": gz.Bytes()} {
+		got, err := Unpack(bytes.NewReader(blob), t.TempDir())
+		if err != nil || got != want {
+			t.Errorf("%s: diff ID = %s, %v; want %s", name, got, err, want)
+		}
+	}
+}
+
+func TestImportLayerVerified(t *testing.T) {
+	layer := makeTar(t, true, file("a", "1"))
+	sum := sha256.Sum256(layer)
+	digest := "sha256:" + hex.EncodeToString(sum[:])
+	bogus := "sha256:" + strings.Repeat("0", 64)
+
+	for name, want := range map[string][2]string{
+		"wrong digest":  {bogus, ""},
+		"wrong diff ID": {digest, bogus},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := &Store{Root: t.TempDir()}
+			_, err := s.ImportLayerVerified(bytes.NewReader(layer), want[0], want[1])
+			if err == nil || !strings.Contains(err.Error(), "expected") {
+				t.Fatalf("err = %v, want a mismatch error", err)
+			}
+			entries, _ := os.ReadDir(filepath.Join(s.Root, "layers", "sha256"))
+			if len(entries) != 0 {
+				t.Errorf("a rejected layer was kept: %v", entries)
+			}
+		})
+	}
+
+	s := &Store{Root: t.TempDir()}
+	if got, err := s.ImportLayerVerified(bytes.NewReader(layer), digest, ""); err != nil || got != digest || !s.HasLayer(digest) {
+		t.Errorf("matching digest: %s, %v", got, err)
+	}
+}
+
+func TestRemoveImage(t *testing.T) {
+	s := &Store{Root: t.TempDir()}
+	base, _ := s.ImportLayer(bytes.NewReader(makeTar(t, false, file("base", "1"))))
+	app, _ := s.ImportLayer(bytes.NewReader(makeTar(t, false, file("app", "1"))))
+	tool, _ := s.ImportLayer(bytes.NewReader(makeTar(t, false, file("tool", "1"))))
+	for _, img := range []Image{
+		{Name: "app", Tag: "v1", Layers: []string{base, app}},
+		{Name: "tool", Tag: "v1", Layers: []string{base, tool}},
+	} {
+		if err := s.Save(img); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// A running container still uses the tool layer.
+	ctr := filepath.Join(s.Root, "containers", "busy")
+	os.MkdirAll(ctr, 0o755)
+	os.WriteFile(filepath.Join(ctr, LowerDirsFile), []byte(s.LayerDir(base)+"\n"+s.LayerDir(tool)+"\n"), 0o644)
+
+	removed, err := s.RemoveImage("app:v1")
+	if err != nil || len(removed) != 1 || removed[0] != app {
+		t.Errorf("remove app: removed %v, %v; want only the app layer (base is shared)", removed, err)
+	}
+	removed, err = s.RemoveImage("tool:v1")
+	if err != nil || len(removed) != 0 {
+		t.Errorf("remove tool: removed %v, %v; want nothing while a container uses its layers", removed, err)
+	}
+	if !s.HasLayer(base) || !s.HasLayer(tool) || s.HasLayer(app) {
+		t.Error("wrong layers left on disk")
+	}
+	if _, err := s.RemoveImage("tool:v1"); err == nil {
+		t.Error("removing a removed image succeeded")
+	}
+
+	// Once the container is gone, nothing protects the layers.
+	os.RemoveAll(ctr)
+	s.Save(Image{Name: "tool", Tag: "v1", Layers: []string{base, tool}})
+	if removed, _ := s.RemoveImage("tool:v1"); len(removed) != 2 {
+		t.Errorf("removed %v, want both remaining layers", removed)
 	}
 }
