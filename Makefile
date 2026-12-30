@@ -26,11 +26,12 @@ rootfs-alpine:
 # Integration tests start real containers, so they need root. We compile
 # everything as the normal user and run only the finished binaries with
 # sudo, so the Go toolchain and its caches never run as root.
-# HULL_TEST_INTERNET=1 also tests outbound access through NAT.
+# HULL_TEST_INTERNET=1 also tests outbound access through NAT, and
+# HULL_TEST_PULL=1 pulls real images from Docker Hub and ECR Public.
 integration: build
 	$(GO) test -c -tags integration -o bin/integration.test ./internal/container
-	cd internal/container && $(SUDO) HULL_BINARY=$(CURDIR)/bin/hull HULL_TEST_ROOTFS=$(ROOTFS) HULL_TEST_INTERNET=$(HULL_TEST_INTERNET) \
-		$(CURDIR)/bin/integration.test -test.v -test.run '^(TestContainer|TestCgroups|TestNetwork|TestImages)$$'
+	cd internal/container && $(SUDO) HULL_BINARY=$(CURDIR)/bin/hull HULL_TEST_ROOTFS=$(ROOTFS) HULL_TEST_INTERNET=$(HULL_TEST_INTERNET) HULL_TEST_PULL=$(HULL_TEST_PULL) \
+		$(CURDIR)/bin/integration.test -test.v -test.run '^(TestContainer|TestCgroups|TestNetwork|TestImages|TestPull)$$'
 
 clean:
 	rm -rf bin rootfs

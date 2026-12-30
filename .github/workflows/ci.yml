@@ -48,4 +48,6 @@ jobs:
         if: matrix.rootfs == 'alpine'
         run: make rootfs-alpine
       - name: integration tests
-        run: make integration HULL_TEST_INTERNET=1
+        # Real pulls run on one job only, to go easy on Docker Hub's
+        # anonymous rate limit.
+        run: make integration HULL_TEST_INTERNET=1 HULL_TEST_PULL=${{ matrix.rootfs == 'busybox' && '1' || '' }}
