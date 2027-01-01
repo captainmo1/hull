@@ -11,6 +11,7 @@ Read the chapter, then read the files it points to. The comments in the code are
 - [Chapter 4: networking from scratch](#chapter-4-networking-from-scratch)
 - [Chapter 5: images, layers and overlayfs](#chapter-5-images-layers-and-overlayfs)
 - [Chapter 6: hull pull, talking to a registry](#chapter-6-hull-pull-talking-to-a-registry)
+- [Chapter 7: hardening](#chapter-7-hardening)
 
 ---
 
@@ -106,7 +107,7 @@ isn't useful until we wire up a veth pair.
 **Why not `chroot`?** `chroot` only changes how one process resolves `/`. The old root stays mounted and reachable,
 and a root process can break out with a second `chroot` and enough `..`. `pivot_root` changes the root of the whole
 mount namespace, and once the old root is unmounted, there's nothing to escape to. (User namespaces and capabilities
-in chapter 7 close the remaining doors.)
+in chapters 7 and 8 close the remaining doors.)
 
 ### PID 1 is special
 
@@ -229,7 +230,7 @@ whatever the rootfs shipped in its own `/dev` is hidden underneath. The integrat
 **Bind mounts instead of mknod.** You can create a device node with `mknod(2)` if you know its major and minor
 numbers (`/dev/null` is 1,3). That needs CAP_MKNOD, and inside a user namespace the kernel refuses it outright,
 because a device node created there would let an unprivileged user reach real hardware. A bind mount of the host's
-`/dev/null` *is* the same device and works in both cases, which matters for rootless mode in chapter 7. runc does
+`/dev/null` *is* the same device and works in both cases, which matters for rootless mode in chapter 8. runc does
 both: mknod when it can, bind mounts when it's in a user namespace.
 
 **devpts with `newinstance`.** Without it, the container would share the host's set of pseudo-terminals, and
@@ -247,11 +248,14 @@ container's own (empty) set.
 ### What /dev doesn't protect against yet
 
 A root process in the container still has CAP_MKNOD, so it could run `mknod /tmp/disk b 8 0` and open the host's
-first SCSI disk through it. Two things close that door, and both are coming:
+first SCSI disk through it. Two things can close that door:
 
-- the **device cgroup controller** (chapter 7): the kernel refuses to open any device not on an allow list, whatever
+- the **device cgroup controller** (chapter 8): the kernel refuses to open any device not on an allow list, whatever
   the node's permissions say. On cgroup v2 it's an eBPF program attached to the cgroup.
-- **dropping capabilities** (chapter 7): without CAP_MKNOD, mknod fails.
+- **dropping CAP_MKNOD** (chapter 7): then mknod fails.
+
+Docker, interestingly, keeps CAP_MKNOD and relies on the device cgroup alone. hull drops CAP_MKNOD until it has its
+own device filter.
 
 That layering, a filesystem view *and* a kernel-enforced rule, is how real runtimes work. Namespaces decide what a
 process can *see*. cgroups and capabilities decide what it can *do*.
@@ -305,8 +309,9 @@ ls /dev/sda /dev/nvme0n1   # No such file or directory
 4. **What does devpts `newinstance` protect against?** Sharing the host's pseudo-terminals. Without it, a container
    could open a host terminal like `/dev/pts/0` and inject input into it.
 5. **A root process in the container runs `mknod /tmp/sda b 8 0`. What stops it from reading the host's disk?**
-   With hull today, nothing. In Docker, two things do: the device cgroup allow list, and CAP_MKNOD being dropped.
-   (Both come in chapter 7.)
+   With hull as of this chapter, nothing. In Docker, the device cgroup allow list: the container can create the
+   node (Docker keeps CAP_MKNOD) but the kernel won't let it open it. Since chapter 7, hull drops CAP_MKNOD, so the
+   mknod itself fails, and chapter 8 adds the device filter.
 6. **You verify a download against a .sha256 file from the same server. What does that protect against?**
    Corruption, not tampering. For tampering you need a hash or signature that comes from somewhere the attacker
    doesn't control.
@@ -447,7 +452,7 @@ checks the directory is gone after exit.
 
 Chapter 2 ended with the open `mknod` hole. On cgroup v1 the device controller was a file (`devices.allow`). On v2
 it's an eBPF program of type `BPF_PROG_TYPE_CGROUP_DEVICE` attached to the cgroup, which allows or denies each
-device open. That needs a small eBPF program and a loader, so it moves to chapter 7 along with capabilities.
+device open. That needs a small eBPF program and a loader, so it moves to chapter 8.
 
 ### See it yourself
 
@@ -703,7 +708,7 @@ the way. `TestSafeMountTarget` checks both a symlinked file and a symlinked `/et
   itself), plus a FORWARD accept. A good exercise.
 - **IPv6**, **user-defined networks**, and removing `hull0` when no container uses it.
 - **Rootless networking**: without root you can't create a veth on the host. Rootless Podman uses user-mode
-  networking (slirp4netns or pasta) for this. That belongs with rootless mode in chapter 7.
+  networking (slirp4netns or pasta) for this. That belongs with rootless mode in chapter 8.
 
 ### See it yourself
 
@@ -864,7 +869,7 @@ delete them in the same `RUN` that created them (or use a multi-stage build).
 
 Creating whiteouts needs root: `mknod` needs CAP_MKNOD, and `trusted.*` xattrs need CAP_SYS_ADMIN. Rootless
 container tools use the `userxattr` mount option (Linux 5.11+), which tells overlayfs to read `user.overlay.*`
-instead. That's for chapter 7.
+instead. That's for chapter 8.
 
 ### A layer is untrusted input
 
@@ -1079,7 +1084,7 @@ to push images; hull doesn't push, so it doesn't.
 | `Entrypoint: ["/app"]`, `Cmd: ["--help"]` | runs `/app --help` | runs `/app echo hi` (`Entrypoint` stays) |
 | `Env` | applied over hull's defaults | same; `-e KEY=VALUE` overrides one key |
 | `WorkingDir` | the starting directory, created if missing | same; `-w` overrides it |
-| `User` | warning: hull runs as root until chapter 7 | same |
+| `User` | the user to run as (from chapter 7); `-u` overrides it | same |
 
 That's exactly `docker run`'s behaviour, and the ENTRYPOINT/CMD difference is a favourite interview question.
 
@@ -1164,5 +1169,253 @@ curl -s -H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.oci.image.
 
 ### Next
 
-Chapter 7: hardening and rootless mode. Dropping capabilities, `no_new_privs`, a seccomp filter, the eBPF device
-filter promised in chapter 3, and user namespaces so hull can run without root.
+Chapter 7: hardening. Dropping capabilities, `no_new_privs`, a seccomp filter, masked paths, and running as the
+image's user.
+
+---
+
+## Chapter 7: hardening
+
+**Files:** `internal/security/caps_linux.go` → `seccomp_linux.go` (+ `seccomp_amd64.go`, `seccomp_arm64.go`) →
+`user.go` → `dropPrivileges` in `internal/container/init_linux.go` → `maskPaths` in
+`internal/container/rootfs_linux.go`
+
+### Root in a container was still root
+
+Until this chapter, root inside a hull container had every one of root's powers on the host: all 41 capabilities,
+every system call. Namespaces limit what a process can *see*, but the kernel is shared, and the kernel checks
+privileges, not namespaces, before letting you load a module, set the clock or mount a filesystem. With
+`CAP_SYS_MODULE`, a container could load a kernel module and own the host in one step.
+
+Real runtimes stack several independent defences, so that one mistake isn't enough to escape. This chapter adds four:
+capabilities, `no_new_privs`, a seccomp filter, and masked paths. It also lets containers run as a non-root user.
+
+### What init gives up, and in what order (`dropPrivileges`)
+
+All of this runs at the very end of init, after every mount and network setting that needed root, just before
+`execve`. Each step needs a privilege that a later step takes away, so the order is forced:
+
+| Step | Needs | Why here |
+|---|---|---|
+| 1. resolve the user in `/etc/passwd` | the new root | it must be the *container's* passwd, not the host's |
+| 2. drop the capability bounding set | CAP_SETPCAP | must happen before the capabilities are reduced |
+| 3. set groups, then GID, then UID | CAP_SETGID, CAP_SETUID | once the UID isn't 0, groups can't change |
+| 4. set the remaining capability sets | — | for non-root users: none at all |
+| 5. `no_new_privs` | — | nothing exec'd later can gain privileges back |
+| 6. the seccomp filter | `no_new_privs` (or CAP_SYS_ADMIN) | last, because it blocks calls the steps above make |
+
+### Capabilities
+
+Since Linux 2.2, root's power has been split into separate capabilities: `CAP_NET_ADMIN` to configure networking,
+`CAP_SYS_TIME` to set the clock, `CAP_SYS_MODULE` to load modules, and 38 more. A process has several sets of
+them. Two matter most here: the **effective** set is what the kernel checks right now, and the **bounding** set is
+the ceiling: nothing, not even a setuid-root program, can ever gain a capability that has left it. That's why init
+drops the bounding set first.
+
+hull keeps Docker's default set minus one:
+
+```text
+CHOWN  DAC_OVERRIDE  FOWNER  FSETID  KILL  SETGID  SETUID  SETPCAP  SETFCAP
+NET_BIND_SERVICE  NET_RAW  SYS_CHROOT  AUDIT_WRITE          (Docker also keeps MKNOD)
+```
+
+As a bit mask, that's the `CapEff` line in `/proc/self/status`. Docker's famous value is `00000000a80425fb`, and
+hull's is `00000000a00425fb`, the same without bit 27, `MKNOD`. `capsh --decode=a00425fb` turns it back into names.
+
+What matters is what's missing:
+
+- **SYS_ADMIN**, the "new root": mount, namespaces, and a long tail of privileged operations. Many container
+  escapes need it.
+- **SYS_MODULE** (kernel modules), **SYS_PTRACE** (attach to other processes), **NET_ADMIN** (routes and firewall
+  rules), **SYS_TIME** (the clock), **SYS_BOOT** (reboot).
+- **DAC_READ_SEARCH**. Docker 0.x kept it, and in 2014 the "Shocker" exploit combined it with the
+  `open_by_handle_at` system call to open files on the host by guessing their file handles. Docker dropped it, and
+  its seccomp profile blocks that call too. hull does both.
+
+Why no MKNOD? As chapter 2 explained, Docker keeps `CAP_MKNOD` and relies on the device cgroup to stop the container
+from *opening* the nodes it creates. hull doesn't have that filter yet (chapter 8), so it doesn't hand out MKNOD:
+`mknod /tmp/sda b 8 0` now fails with "Operation not permitted".
+
+`--cap-add NET_ADMIN` and `--cap-drop NET_RAW` adjust the set, `ALL` works with both, as in Docker, and non-root
+users get no capabilities at all.
+
+### The Go detail: capabilities belong to a thread
+
+In Linux, capabilities, the seccomp filter and user IDs are **per thread**. A Go program runs on several OS threads,
+and the scheduler moves goroutines between them. If init dropped capabilities on one thread and then called `execve`
+from another, the container would start with full privileges.
+
+So `Init` starts with `runtime.LockOSThread()`, which pins its goroutine to one thread for good, and
+`dropPrivileges` uses raw system calls (`RawSyscall(SYS_CAPSET, ...)`, `SYS_SETRESUID`...) that act on that thread
+only. Go's own `syscall.Setuid` changes *every* thread, which is correct for a normal program but unnecessary here:
+`execve` starts the new program with the calling thread's credentials and throws all other threads away. runc does
+the same, and for the same reason.
+
+### no_new_privs
+
+`prctl(PR_SET_NO_NEW_PRIVS, 1)` makes `execve` unable to add privileges: setuid and setgid bits and file
+capabilities are ignored for this process and everything it starts. `sudo` and `su` stop working in the container,
+which is the point. It's also what allows a process to install a seccomp filter without `CAP_SYS_ADMIN`.
+
+Docker only sets it with `--security-opt no-new-privileges`. Kubernetes sets it when a pod says
+`allowPrivilegeEscalation: false`. hull always sets it.
+
+### seccomp: a filter on system calls
+
+Capabilities decide what privileged operations succeed. seccomp decides which system calls can be made at all,
+however privileged the caller. It's a second wall for the case where the first one has a hole: a kernel bug
+reachable through some rarely used system call.
+
+A seccomp filter is a small program in **classic BPF**, a tiny virtual machine the kernel runs on every system
+call. It reads a `struct seccomp_data` (the call number, the architecture and the arguments) and returns a verdict:
+allow, fail with an errno, or kill the process. hull builds its filter by hand in `Filter()`:
+
+```text
+  ld  [arch]               ; which ABI is this call using?
+  jeq AUDIT_ARCH_X86_64, skip
+  ret KILL_PROCESS         ; not ours: kill
+  ld  [nr]                 ; the system call number
+  jge 0x40000000 -> EPERM  ; x32 ABI numbers on amd64
+  jeq clone3 -> ENOSYS
+  jeq clone, 0, skip 2
+  ld  [args[0]]            ; clone's flags
+  jset NAMESPACE_FLAGS -> EPERM, else ALLOW
+  jeq kexec_load -> EPERM  ; ...one per blocked call, about forty
+  ret ALLOW
+  ret ERRNO(EPERM)
+  ret ERRNO(ENOSYS)
+```
+
+Three parts are subtle, and each is a classic mistake:
+
+1. **Check the architecture first.** On x86_64, a process can also make 32-bit system calls (`int 0x80`), and
+   those use *different numbers*: 32-bit `mount` isn't 165. A filter that only compares numbers can be bypassed by
+   switching ABI. The same goes for x32, which reuses the 64-bit numbers with bit 30 set. hull kills other
+   architectures and denies x32. (Docker instead lists the 32-bit ABIs with their own numbers, so 32-bit programs
+   work in Docker and don't in hull.)
+2. **clone3 returns ENOSYS.** BPF can only look at the registers, not at memory. `clone`'s flags are in a register,
+   so the filter can refuse namespace flags. `clone3` passes its flags in a struct in memory, so the filter can't
+   see them. Docker's answer, copied here, is to pretend `clone3` doesn't exist. glibc then falls back to `clone`,
+   which the filter can check.
+3. **Jumps are 8 bits.** A classic BPF jump can skip at most 255 instructions, which limits how filters are laid
+   out. That's one reason real profiles are compiled by a library (libseccomp) rather than written by hand.
+
+**A deny list.** Docker's default profile is an allow list of about 350 calls, which is stricter. hull uses a deny
+list of the calls that matter most, because it's short enough to read:
+
+- changing the kernel (`init_module`, `kexec_load`) or the machine (`reboot`, `swapon`)
+- the clock (`settimeofday`, `clock_settime`)
+- mounts, the new mount API, `pivot_root`
+- `unshare` and `setns`. In 2022, CVE-2022-0492 let a process escape through cgroup v1's `release_agent` after
+  creating a new user namespace with `unshare`. Containers with a seccomp profile were protected, because they
+  couldn't call `unshare`.
+- `open_by_handle_at` (Shocker), `bpf`, `perf_event_open`, `userfaultfd`, `keyctl`, and `io_uring`, which has had a
+  long run of kernel CVEs. Docker started blocking it in 2023.
+
+`--seccomp unconfined` turns the filter off. The integration tests show the layering: with `--cap-add SYS_ADMIN`
+alone, `mount` still fails because of seccomp, and only with both flags does it work.
+
+### Masked and read-only paths
+
+`/proc` and `/sys` aren't fully namespaced. Some of their files describe or control the whole host:
+
+| Path | What it is | hull |
+|---|---|---|
+| `/proc/kcore` | the host's physical memory, as a core file | `/dev/null` mounted over it |
+| `/proc/keys`, `/proc/timer_list`, `/proc/sched_debug` | kernel keyrings, every process's timers, the scheduler's state | `/dev/null` |
+| `/proc/acpi`, `/proc/scsi`, `/sys/firmware` | hardware details and controls | an empty read-only tmpfs |
+| `/proc/sys` | kernel settings (sysctls), mostly host-wide | read-only |
+| `/proc/sysrq-trigger` | write `b` to reboot the machine | read-only |
+| `/sys` | devices, drivers, kernel objects | mounted read-only |
+
+That's the same list runc uses. Making a bind mount read-only takes two calls, a bind and then a remount with
+`MS_RDONLY`, and the remount must repeat `/proc`'s `nosuid,nodev,noexec`, or it would try to remove them.
+
+### Running as a user (`user.go`)
+
+`-u`, or the image's `User` field, accepts Docker's forms: `app`, `1000`, `app:staff`, `1000:1000`. Names are looked
+up in the **container's** `/etc/passwd` and `/etc/group`, which is why this happens after `pivot_root`. The host's
+"app" user, if there is one, has nothing to do with the image's. Numeric IDs work even without a passwd entry.
+
+The switch sets supplementary groups (every group that lists the user as a member), then the GID, then the UID, in
+that order, because a non-root process can't change its groups. Switching from root to another UID clears the
+permitted and effective capability sets, so non-root users get no capabilities. `HOME` becomes the user's home
+directory, or `/` if the user isn't in passwd, as in Docker.
+
+### Surprises the tests found
+
+- **Commas in paths break overlayfs.** A test named "a user by name, from the image's /etc/passwd" failed with
+  "mount overlay: no such file or directory". Go's `t.TempDir()` puts the test name in the directory path, so the
+  image store's path contained a comma. overlayfs options are one comma-separated string (and `lowerdir` uses colons
+  between layers), so the path got cut in two. `mountOverlay` now refuses such paths with a clear message.
+- **Tools that fail quietly.** busybox's `date -s` prints "can't set date: Operation not permitted" and still exits
+  with 0. A test that only checked the exit code thought setting the clock had worked. The test now also counts an
+  error message as a refusal.
+- **A correction.** Chapter 2 used to say Docker drops `CAP_MKNOD`. It doesn't: Docker relies on the device cgroup.
+  Chapter 2 is fixed.
+
+### How it's tested
+
+- **Every seccomp rule, without the kernel.** `TestFilterRules` runs the generated program through a 40-line classic
+  BPF interpreter: allowed calls, blocked calls, `clone` for a thread (allowed) and into a new user namespace
+  (denied), `clone3` (ENOSYS), a 32-bit call (killed) and an x32 call (denied).
+- **Then with the kernel, in a subprocess.** A seccomp filter can never be removed, so testing it inside the test
+  process would restrict the test process too. `TestMain` doubles as a helper: run with `HULL_SECURITY_HELPER` set,
+  the test binary installs the real filter (or drops real capabilities, or switches user), tries some system calls,
+  and prints what the kernel answered. The tests read its output.
+- **Integration tests** check `CapEff`, `CapBnd`, `NoNewPrivs` and `Seccomp` in a container's `/proc/self/status`;
+  that mount, unshare, mknod, setting the clock and writing sysctls fail while chown and ping still work; masking;
+  the escape hatches; `--cap-drop ALL`; and a named user with a supplementary group from an image's passwd file.
+  The network tests from chapter 4 still pass with all this on, and `ping` still works because `NET_RAW` is kept.
+
+### Not done yet
+
+- **The device filter** (chapter 8): the cgroup v2 eBPF program promised in chapters 2 and 3.
+- **Rootless mode** (chapter 8): user namespaces, so the container's root maps to an unprivileged user on the host.
+- **AppArmor and SELinux**, which Docker also applies, aren't planned for hull.
+
+### See it yourself
+
+```bash
+make build rootfs
+sudo ./bin/hull run ./rootfs /bin/sh -c 'grep -E "^(Cap|NoNewPrivs|Seccomp)" /proc/self/status'
+capsh --decode=00000000a00425fb          # on the host, if libcap is installed
+
+sudo ./bin/hull run ./rootfs /bin/sh -c 'mount -t tmpfs none /tmp; unshare -n true; mknod /tmp/x b 8 0'
+sudo ./bin/hull run ./rootfs /bin/sh -c 'cat /proc/kcore | wc -c; echo 1 > /proc/sys/vm/drop_caches'
+sudo ./bin/hull run -u 1000:1000 ./rootfs /bin/sh -c 'id; grep CapEff /proc/self/status'
+sudo ./bin/hull run --cap-add SYS_ADMIN ./rootfs /bin/sh -c 'mount -t tmpfs none /tmp'            # seccomp says no
+sudo ./bin/hull run --cap-add SYS_ADMIN --seccomp unconfined ./rootfs /bin/sh -c 'mount -t tmpfs none /tmp && echo ok'
+```
+
+### Questions you should be able to answer
+
+1. **Is root in a container root on the host?** Without user namespaces, it's the same UID 0, held back only by
+   dropped capabilities, seccomp, namespaces and LSMs like AppArmor. With user namespaces, the container's root maps
+   to an unprivileged UID on the host.
+2. **Capabilities versus seccomp?** Capabilities decide whether privileged operations pass the kernel's permission
+   checks. seccomp decides which system calls, and which arguments, reach the kernel at all. Together they're defence
+   in depth: seccomp shrinks the kernel attack surface even for operations no capability guards.
+3. **Why is `CAP_SYS_ADMIN` so dangerous?** It's a catch-all: mounts, namespaces and many privileged ioctls. Many
+   container escapes need it.
+4. **What does `no_new_privs` do, and what's the Kubernetes setting for it?** It stops `execve` from granting
+   privileges through setuid bits or file capabilities. `allowPrivilegeEscalation: false`.
+5. **Why must a seccomp filter check the architecture first?** 32-bit and x32 system calls use different numbers,
+   so a number-only filter can be bypassed by switching ABI.
+6. **Why do Docker and hull make `clone3` return ENOSYS?** seccomp BPF can't read memory, and `clone3`'s flags are in
+   memory, so namespace flags can't be filtered. ENOSYS makes libc fall back to `clone`, whose flags are in a
+   register.
+7. **What's the capability bounding set, and why is it dropped first?** The ceiling on capabilities any future
+   `execve` can grant. Dropping from it needs `CAP_SETPCAP`, which may be gone after the other sets are reduced.
+8. **Why resolve the container's user from its own `/etc/passwd`, after `pivot_root`?** User names mean what the
+   image says they mean. The host's passwd is a different file with different users.
+9. **Why do Go container runtimes call `runtime.LockOSThread` before dropping privileges?** Capabilities, seccomp and
+   raw `setuid` are per thread, and `execve` uses the calling thread's credentials. Without the lock, the runtime
+   could exec from a thread that still has them.
+10. **What's `/proc/kcore`, and why is it masked?** The host's physical memory exposed as a core file. It isn't
+    namespaced, so a container should never see it.
+
+### Next
+
+Chapter 8: the device filter, an eBPF program attached to the container's cgroup, and rootless mode with user
+namespaces.

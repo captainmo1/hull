@@ -70,9 +70,11 @@ online
 5. Started from an image (`hull pull` fetches them from registries, verifying every layer), the container gets an
    overlayfs mount of the image's layers under its own writable layer, mounted inside its mount namespace and
    discarded on exit.
-6. Every container gets its own network namespace. With `--net bridge`, hull plugs a veth pair into the `hull0`
+6. Just before exec, init drops to Docker's default capabilities (minus MKNOD), sets `no_new_privs`, installs a
+   seccomp filter and switches to the image's user. `/proc` and `/sys` are masked like runc's.
+7. Every container gets its own network namespace. With `--net bridge`, hull plugs a veth pair into the `hull0`
    bridge before init starts, through a small hand-written netlink client, and NATs outbound traffic.
-7. The parent forwards termination signals, reports OOM kills, cleans up the cgroup, veth and address, and exits with
+8. The parent forwards termination signals, reports OOM kills, cleans up the cgroup, veth and address, and exits with
    the container's exit code (128+N for signal N, 127 for command not found).
 
 ## Roadmap
@@ -83,7 +85,8 @@ online
 - [x] Networking: own network namespace, `--net none|bridge|host`, veth pair, bridge, NAT, IPAM, DNS, hand-written netlink
 - [x] Images: layer store, safe layer unpacking, OCI whiteouts, overlayfs, `hull import`, `hull images`
 - [x] `hull pull` from OCI registries (Docker Hub, GHCR, ECR Public): token auth, multi-platform indexes, digest and diff ID verification; image defaults (Cmd, Entrypoint, Env, WorkingDir), `-e`, `-w`, `hull rmi` with layer garbage collection
-- [ ] Hardening: capabilities, `no_new_privs`, seccomp, eBPF device filter, rootless mode with user namespaces
+- [x] Hardening: capabilities (Docker's defaults minus MKNOD), `no_new_privs`, a hand-written seccomp filter, masked and read-only `/proc` and `/sys`, users (`-u` and the image's `User`), `--cap-add`, `--cap-drop`, `--seccomp`
+- [ ] eBPF device filter on cgroup v2, rootless mode with user namespaces
 - [ ] Release builds
 
 ## Development
