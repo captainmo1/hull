@@ -6,9 +6,11 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"runtime"
 	"syscall"
 
 	"github.com/captainmo1/hull/internal/network"
+	"github.com/captainmo1/hull/internal/security"
 )
 
 // initPipeFd is where init finds the config pipe: ExtraFiles[0] in the
@@ -35,6 +37,11 @@ func configureNetwork(n NetConfig) error {
 // the parent, sets up the container, and then replaces itself with the
 // user's command via execve(2). It returns only on error.
 func Init() error {
+	// Capabilities, the seccomp filter and (with raw syscalls) user IDs
+	// belong to one OS thread in Linux. Pin this goroutine to its thread,
+	// so the thread we restrict in dropPrivileges is the one that execs.
+	runtime.LockOSThread()
+
 	pipe := os.NewFile(initPipeFd, "hull-init-pipe")
 	if pipe == nil {
 		return fmt.Errorf("fd %d is not open: init must be started by `hull run`", initPipeFd)
@@ -85,10 +92,71 @@ func Init() error {
 		return fmt.Errorf("find %q in the container: %w", cfg.Args[0], err)
 	}
 
+	// Last step before exec: give up everything the command shouldn't
+	// have. See walkthrough chapter 7.
+	if err := dropPrivileges(&cfg); err != nil {
+		return err
+	}
+
 	// execve keeps our PID (1), our namespaces and our open stdio, and
 	// swaps in the new program. From here on, the user's command *is* PID 1.
 	if err := syscall.Exec(path, cfg.Args, os.Environ()); err != nil {
 		return fmt.Errorf("exec %s: %w", path, err)
 	}
 	return nil // unreachable: a successful exec never returns
+}
+
+// dropPrivileges runs after all the setup that needed root, in this
+// order, each step needing the privileges the later ones take away:
+//
+//  1. resolve the user in the container's /etc/passwd (needs the new root)
+//  2. drop capabilities from the bounding set (needs CAP_SETPCAP)
+//  3. switch groups and user (needs CAP_SETGID, CAP_SETUID)
+//  4. set the remaining capability sets
+//  5. no_new_privs, so nothing we exec can gain privileges back
+//  6. the seccomp filter (needs no_new_privs or CAP_SYS_ADMIN)
+func dropPrivileges(cfg *Config) error {
+	user, err := security.ResolveUser(cfg.User, "/etc/passwd", "/etc/group")
+	if err != nil {
+		return err
+	}
+	keep, err := security.Mask(cfg.Caps)
+	if err != nil {
+		return err
+	}
+	if err := security.DropBoundingSet(keep); err != nil {
+		return err
+	}
+	if user.UID != 0 || user.GID != 0 || len(user.Groups) > 0 {
+		if err := security.SwitchUser(user.UID, user.GID, user.Groups); err != nil {
+			return err
+		}
+	}
+	if user.UID != 0 {
+		// setuid to a non-root user already cleared the permitted and
+		// effective sets; clear inheritable too. Non-root users get no
+		// capabilities, as in Docker.
+		keep = 0
+		// HOME should be the user's, not root's default. A user that isn't
+		// in /etc/passwd gets "/", as in Docker.
+		if os.Getenv("HOME") == "/root" {
+			home := user.Home
+			if home == "" {
+				home = "/"
+			}
+			os.Setenv("HOME", home)
+		}
+	}
+	if err := security.SetCapabilities(keep); err != nil {
+		return err
+	}
+	if err := security.SetNoNewPrivs(); err != nil {
+		return err
+	}
+	if cfg.Seccomp {
+		if err := security.InstallFilter(); err != nil {
+			return err
+		}
+	}
+	return nil
 }

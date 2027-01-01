@@ -17,6 +17,7 @@ import (
 	"github.com/captainmo1/hull/internal/cgroups"
 	"github.com/captainmo1/hull/internal/image"
 	"github.com/captainmo1/hull/internal/registry"
+	"github.com/captainmo1/hull/internal/security"
 )
 
 // Config describes one container. The parent fills it in from the command
@@ -54,6 +55,13 @@ type Config struct {
 	// Overlay is set for containers started from an image: init mounts
 	// these layers with overlayfs at Rootfs. See walkthrough chapter 5.
 	Overlay *Overlay `json:"overlay,omitempty"`
+	// Caps are the capabilities the command keeps. See walkthrough chapter 7.
+	Caps []string `json:"caps"`
+	// Seccomp turns the default seccomp filter on (--seccomp unconfined: off).
+	Seccomp bool `json:"seccomp"`
+	// User is who the command runs as: the image's User or -u, resolved by
+	// init against the container's /etc/passwd. Empty means root.
+	User string `json:"user,omitempty"`
 }
 
 // Overlay describes the overlayfs mount that becomes the container's root.
@@ -96,6 +104,10 @@ type Options struct {
 	ImageRoot string
 	Env       []string // -e KEY=VALUE, applied over the image's Env
 	Workdir   string   // -w, overrides the image's WorkingDir
+	CapAdd    []string // --cap-add
+	CapDrop   []string // --cap-drop
+	Seccomp   string   // "default" (or empty) or "unconfined"
+	User      string   // -u, overrides the image's User
 }
 
 // mergeEnv layers KEY=VALUE lists: later lists override earlier ones,
@@ -184,8 +196,22 @@ func NewConfig(positional []string, opts Options) (*Config, error) {
 		return nil, fmt.Errorf("working directory %q must be an absolute path", cwd)
 	}
 	var warnings []string
-	if u := imgCfg.User; u != "" && u != "root" && u != "0" && u != "0:0" {
-		warnings = append(warnings, fmt.Sprintf("the image asks to run as user %q, but hull runs everything as root for now (chapter 7)", u))
+	caps, err := security.CapSet(opts.CapAdd, opts.CapDrop)
+	if err != nil {
+		return nil, err
+	}
+	seccomp := true
+	switch opts.Seccomp {
+	case "", "default":
+	case "unconfined":
+		seccomp = false
+		warnings = append(warnings, "--seccomp unconfined: the container can make any system call its capabilities allow")
+	default:
+		return nil, fmt.Errorf("--seccomp %q: want default or unconfined", opts.Seccomp)
+	}
+	user := imgCfg.User
+	if opts.User != "" {
+		user = opts.User
 	}
 
 	var res cgroups.Resources
@@ -222,6 +248,9 @@ func NewConfig(positional []string, opts Options) (*Config, error) {
 		Network:   netcfg,
 		Image:     imageRef,
 		Overlay:   overlay,
+		Caps:      caps,
+		Seccomp:   seccomp,
+		User:      user,
 	}, nil
 }
 

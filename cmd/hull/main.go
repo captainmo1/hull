@@ -46,6 +46,10 @@ Flags for run:
   --ip address        a specific address with --net bridge, e.g. 10.77.0.50
   -e KEY=VALUE        set an environment variable (repeatable)
   -w dir              working directory inside the container
+  -u, --user user     run as this user: name, uid, name:group or uid:gid
+  --cap-add cap       keep a capability beyond the defaults, e.g. NET_ADMIN (repeatable, ALL for all)
+  --cap-drop cap      drop a default capability (repeatable, ALL for none)
+  --seccomp profile   default, or unconfined to turn the system call filter off
 
 With an image, the command defaults to the image's, and its environment
 and working directory apply unless -e or -w override them.
@@ -119,6 +123,11 @@ func cmdRun(args []string) int {
 	opts.ImageRoot = imageRoot()
 	fs.Var((*stringList)(&opts.Env), "e", "environment variable KEY=VALUE")
 	fs.StringVar(&opts.Workdir, "w", "", "working directory")
+	fs.StringVar(&opts.User, "u", "", "user")
+	fs.StringVar(&opts.User, "user", "", "user")
+	fs.Var((*stringList)(&opts.CapAdd), "cap-add", "capability to add")
+	fs.Var((*stringList)(&opts.CapDrop), "cap-drop", "capability to drop")
+	fs.StringVar(&opts.Seccomp, "seccomp", "default", "seccomp profile")
 
 	// flag stops parsing at the first non-flag argument, so in
 	// `hull run --hostname box ./rootfs ls -l` the "-l" goes to ls, not hull.

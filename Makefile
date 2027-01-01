@@ -31,7 +31,7 @@ rootfs-alpine:
 integration: build
 	$(GO) test -c -tags integration -o bin/integration.test ./internal/container
 	cd internal/container && $(SUDO) HULL_BINARY=$(CURDIR)/bin/hull HULL_TEST_ROOTFS=$(ROOTFS) HULL_TEST_INTERNET=$(HULL_TEST_INTERNET) HULL_TEST_PULL=$(HULL_TEST_PULL) \
-		$(CURDIR)/bin/integration.test -test.v -test.run '^(TestContainer|TestCgroups|TestNetwork|TestImages|TestPull)$$'
+		$(CURDIR)/bin/integration.test -test.v -test.run '^(TestContainer|TestCgroups|TestNetwork|TestImages|TestPull|TestSecurity)$$'
 
 clean:
 	rm -rf bin rootfs

@@ -70,6 +70,68 @@ func setupRootfs(cfg *Config) error {
 	if err := syscall.Mount("proc", "/proc", "proc", flags, ""); err != nil {
 		return fmt.Errorf("mount /proc: %w", err)
 	}
+
+	// 7. sysfs, read-only. Many programs look things up in /sys; none of
+	// them should change the host's hardware settings through it.
+	if err := os.MkdirAll("/sys", 0o555); err != nil {
+		return fmt.Errorf("create /sys: %w", err)
+	}
+	if err := syscall.Mount("sysfs", "/sys", "sysfs", flags|syscall.MS_RDONLY, ""); err != nil {
+		return fmt.Errorf("mount /sys: %w", err)
+	}
+
+	// 8. Hide or freeze the parts of /proc and /sys that are about the
+	// host, not the container. See maskPaths below.
+	return maskPaths()
+}
+
+// maskedPaths are hidden: files get /dev/null mounted over them, and
+// directories an empty read-only tmpfs. They aren't namespaced, so they
+// would show (or let you poke at) the host: /proc/kcore is the host's
+// physical memory as a core file, /proc/keys the kernel's keyrings,
+// /proc/timer_list timers of every process on the machine. This is the
+// list runc and Docker use.
+var maskedPaths = []string{
+	"/proc/acpi", "/proc/asound", "/proc/interrupts", "/proc/kcore", "/proc/keys",
+	"/proc/latency_stats", "/proc/sched_debug", "/proc/scsi", "/proc/timer_list",
+	"/proc/timer_stats", "/sys/devices/virtual/powercap", "/sys/firmware",
+}
+
+// readonlyPaths stay visible but can't be written: /proc/sys holds the
+// kernel's settings (sysctls), most of which are host-wide, and
+// /proc/sysrq-trigger can reboot the machine.
+var readonlyPaths = []string{"/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys", "/proc/sysrq-trigger"}
+
+func maskPaths() error {
+	for _, p := range maskedPaths {
+		fi, err := os.Stat(p)
+		if err != nil {
+			continue // not on this kernel
+		}
+		if fi.IsDir() {
+			err = syscall.Mount("tmpfs", p, "tmpfs", syscall.MS_RDONLY, "size=0")
+		} else {
+			err = syscall.Mount("/dev/null", p, "", syscall.MS_BIND, "")
+		}
+		if err != nil {
+			return fmt.Errorf("mask %s: %w", p, err)
+		}
+	}
+	for _, p := range readonlyPaths {
+		if _, err := os.Stat(p); err != nil {
+			continue
+		}
+		// Read-only bind mounts take two steps: bind, then remount the
+		// bind read-only. The flags /proc already has must be repeated, or
+		// the remount would try to drop them.
+		if err := syscall.Mount(p, p, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
+			return fmt.Errorf("bind %s: %w", p, err)
+		}
+		ro := uintptr(syscall.MS_BIND | syscall.MS_REMOUNT | syscall.MS_RDONLY | syscall.MS_NOSUID | syscall.MS_NODEV | syscall.MS_NOEXEC)
+		if err := syscall.Mount("", p, "", ro, ""); err != nil {
+			return fmt.Errorf("make %s read-only: %w", p, err)
+		}
+	}
 	return nil
 }
 
@@ -188,6 +250,16 @@ const maxMountData = 4096
 // and every deletion, lands in upper, so the layers are never modified
 // and any number of containers can share them.
 func mountOverlay(ov *Overlay, target string) error {
+	// Mount options are one string: "," separates options and ":"
+	// separates layers, so a path containing either would be cut in the
+	// wrong place, and the mount fails with a baffling "no such file or
+	// directory". (Go's t.TempDir puts test names in paths, commas and all:
+	// that's how hull's tests found this.)
+	for _, p := range append(append([]string{}, ov.Lower...), ov.Upper, ov.Work) {
+		if strings.ContainsAny(p, ",:") {
+			return fmt.Errorf("overlayfs can't use a path containing ',' or ':': %s (move the image store with HULL_ROOT)", p)
+		}
+	}
 	lower := make([]string, len(ov.Lower))
 	for i, l := range ov.Lower {
 		lower[len(ov.Lower)-1-i] = l

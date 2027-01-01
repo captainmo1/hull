@@ -51,3 +51,12 @@ func TestSafeMountTarget(t *testing.T) {
 		t.Error("a directory was accepted as a file mount target")
 	}
 }
+
+func TestMountOverlayRejectsSeparators(t *testing.T) {
+	for _, bad := range []string{"/var/lib/hull,x/layer", "/var/lib/hull:x/layer"} {
+		err := mountOverlay(&Overlay{Lower: []string{bad}, Upper: "/u", Work: "/w"}, t.TempDir())
+		if err == nil || !strings.Contains(err.Error(), "can't use a path") {
+			t.Errorf("lower %q: err = %v", bad, err)
+		}
+	}
+}
