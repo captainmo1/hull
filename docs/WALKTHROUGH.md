@@ -1116,6 +1116,12 @@ Deleting a layer directory under a mounted overlay is undefined behaviour, so th
 - **Reuse:** a second pull fetches the config again but no layers, and the token is fetched once per pull.
 - **Real pulls in CI** (`integration_pull_test.go`): `alpine` from Docker Hub, run with its default command,
   environment and an `-e`/`-w` override, pulled again to check layer reuse, `busybox` from ECR Public, and `rmi`.
+  On the first run, alpine's single 3.9 MB layer came from Docker Hub in 122 ms and busybox's 2.2 MB layer from ECR
+  Public in 96 ms, both through an index where hull picked linux/amd64.
+- **A note on CI itself:** the first CI run for this chapter sat in "queued" for almost four hours. GitHub Actions had
+  a platform problem that evening where jobs in some personal-account repositories got no runner. Nothing was wrong
+  with the code. When CI is stuck queued and the jobs have no runner assigned, check the status reports before you
+  start debugging.
 
 ### See it yourself
 

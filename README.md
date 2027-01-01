@@ -26,7 +26,18 @@ $ sudo ./bin/hull run --cpus 0.5 --stats ./rootfs /bin/sh -c "timeout 2 sh -c 'w
 hull: stats: cpu 1.03s, memory peak 1.2MiB, oom kills 0
 ```
 
-Run it from an image instead of a directory, so every container gets its own writable layer:
+Pull images from a registry, verifying every layer on the way in (real output from CI):
+
+```console
+$ sudo ./bin/hull pull alpine
+pulling docker.io/library/alpine:latest
+  index: picked linux/amd64 4982316723c1
+  da0a1c98e295 3.9 MB in 122ms
+pulled alpine:latest (manifest sha256:4982316723c1242097cdb63f1362899011d8f95168da8a619a774453b7d9e1c1)
+$ sudo ./bin/hull run alpine cat /etc/os-release
+```
+
+Or build one from a directory yourself. Either way, every container gets its own writable layer:
 
 ```console
 $ tar -C rootfs -czf rootfs.tar.gz . && sudo ./bin/hull import base:v1 rootfs.tar.gz
